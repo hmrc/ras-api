@@ -27,10 +27,10 @@ case class DesRequestData(
   isBulkRequest: Boolean
 ) {
 
-  def successAudit(httpStatus: Int): Map[String, String] =
-    DesAuditData.success(userId, nino, corrId, requestId, number, isBulkRequest, httpStatus)
+  def successAudit(httpStatus: Int, requestJson: String): Map[String, String] =
+    DesAuditData.success(userId, nino, corrId, requestId, number, isBulkRequest, httpStatus, requestJson)
 
-  def failureAudit(failure: ConnectorFailure, responseCode: String): Map[String, String] =
-    DesAuditData.failure(userId, nino, corrId, requestId, number, isBulkRequest, failure, responseCode)
+  def failureAudit(failure: ConnectorFailure, responseCode: String, requestJson: String): Map[String, String] =
+    DesAuditData.failure(userId, nino, corrId, requestId, number, isBulkRequest, failure, responseCode, requestJson)
 
 }

@@ -27,7 +27,8 @@ object DesAuditData {
     requestId: Option[String],
     attempt: Int,
     isBulkRequest: Boolean,
-    outcome: String
+    outcome: String,
+    requestJson: String
   ): Map[String, String] =
     Map(
       "downstreamService" -> "DES",
@@ -36,7 +37,8 @@ object DesAuditData {
       "correlationId"     -> corrId,
       "attempt"           -> attempt.toString,
       "requestSource"     -> (if (isBulkRequest) "FE_BULK" else "API"),
-      "outcome"           -> outcome
+      "outcome"           -> outcome,
+      "requestJson"       -> requestJson
     ) ++ requestId.map("requestId" -> _)
 
   def success(
@@ -46,9 +48,11 @@ object DesAuditData {
     requestId: Option[String],
     attempt: Int,
     isBulkRequest: Boolean,
-    httpStatus: Int
+    httpStatus: Int,
+    requestJson: String
   ): Map[String, String] =
-    baseMap(userId, nino, corrId, requestId, attempt, isBulkRequest, "SUCCESS") + ("httpStatus" -> httpStatus.toString)
+    baseMap(userId, nino, corrId, requestId, attempt, isBulkRequest, "SUCCESS", requestJson) +
+      ("httpStatus" -> httpStatus.toString)
 
   def failure(
     userId: String,
@@ -58,14 +62,15 @@ object DesAuditData {
     attempt: Int,
     isBulkRequest: Boolean,
     failure: ConnectorFailure,
-    responseCode: String // the code returned to the caller for this attempt, e.g. DO_NOT_RE_PROCESS
+    responseCode: String, // the code returned to the caller for this attempt, e.g. DO_NOT_RE_PROCESS
+    requestJson: String
   ): Map[String, String] = {
     val status      = failure.status.map(s => "httpStatus" -> s.toString)
     val parseErrors = failure.parseErrors.map(e => "parseErrors" -> e)
     val cause       = failure.cause.map(c => "cause" -> c.getClass.getSimpleName)
     val errorDetail = failure.cause.flatMap(c => Option(c.getMessage)).map("errorDetail" -> _)
 
-    baseMap(userId, nino, corrId, requestId, attempt, isBulkRequest, "FAILURE") ++
+    baseMap(userId, nino, corrId, requestId, attempt, isBulkRequest, "FAILURE", requestJson) ++
       Map("reason" -> failure.reason.toString, "responseCode" -> responseCode) ++
       status ++ parseErrors ++ cause ++ errorDetail
   }
