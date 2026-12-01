@@ -196,7 +196,7 @@ class DesConnectorSpec
     )
   }
 
-  def desAudits(): List[Map[String, String]] = {
+  def capturedAudits(): List[Map[String, String]] = {
     val captor: ArgumentCaptor[Map[String, String]] = ArgumentCaptor.forClass(classOf[Map[String, String]])
 
     verify(mockAuditService, atLeastOnce())
@@ -204,6 +204,11 @@ class DesConnectorSpec
 
     captor.getAllValues.asScala.toList
   }
+
+  // the request payload is audited separately, before the DES call - keep the response audits for the assertions below
+  def desAudits(): List[Map[String, String]] = capturedAudits().filter(_.contains("outcome"))
+
+  def requestAudits(): List[Map[String, String]] = capturedAudits().filter(_.contains("requestJson"))
 
   def baseAuditFields(attempt: Int, outcome: String, requestSource: String = "API"): Map[String, String] = Map(
     "downstreamService" -> "DES",
@@ -255,6 +260,24 @@ class DesConnectorSpec
         // success is visible through the audit only, to keep bulk-file log volume down
         logs shouldBe empty
       }
+
+    "audit the request JSON payload sent to DES" in {
+      stubDesResponse(200, successBody())
+
+      await(defaultConnector.getResidencyStatus(member, userId))
+
+      val expectedPayload = Json.obj(
+        "nino"                        -> member.nino,
+        "firstName"                   -> member.firstName,
+        "lastName"                    -> member.lastName,
+        "dob"                         -> member.dateOfBirth.format(formatter),
+        "pensionSchemeOrganisationID" -> userId
+      )
+
+      val requests = requestAudits()
+      requests                                   should have size 1
+      Json.parse(requests.head("requestJson")) shouldBe expectedPayload
+    }
 
     "When the requested API version is V2.0" should {
 

@@ -128,6 +128,8 @@ class DesConnector @Inject() (
         .as[JsObject] + ("pensionSchemeOrganisationID" -> Json.toJson(call.userId))
     )
 
+    auditService.audit(DES_AUDIT_TYPE, uri, Map("requestJson" -> Json.stringify(payload)))
+
     val desHc = HeaderCarrier(requestId = hc.requestId, sessionId = hc.sessionId)
 
     httpPost
