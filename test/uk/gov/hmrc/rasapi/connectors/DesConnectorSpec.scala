@@ -256,6 +256,24 @@ class DesConnectorSpec
         logs shouldBe empty
       }
 
+    "audit the request JSON payload sent to DES alongside the outcome" in {
+      stubDesResponse(200, successBody())
+
+      await(defaultConnector.getResidencyStatus(member, userId))
+
+      val expectedPayload = Json.obj(
+        "nino"                        -> member.nino,
+        "firstName"                   -> member.firstName,
+        "lastName"                    -> member.lastName,
+        "dob"                         -> member.dateOfBirth.format(formatter),
+        "pensionSchemeOrganisationID" -> userId
+      )
+
+      val audits = desAudits()
+      audits                                   should have size 1
+      Json.parse(audits.head("requestJson")) shouldBe expectedPayload
+    }
+
     "When the requested API version is V2.0" should {
 
       "map a Welsh resident for CY and CYPlusOne" in {

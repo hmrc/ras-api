@@ -138,7 +138,7 @@ class DesConnector @Inject() (
       .execute[HttpResponse]
       .map(resolveResponse)
       .recover { case e => Left(handleException(e)) }
-      .map(recordRequestAndTransformResult(_, call, uri))
+      .map(recordRequestAndTransformResult(_, call, uri, Json.stringify(payload)))
   }
 
   private def resolveResponse(response: HttpResponse): Either[ConnectorFailure, (ResidencyStatus, Int)] = {
@@ -206,13 +206,14 @@ class DesConnector @Inject() (
   private def recordRequestAndTransformResult(
     result: Either[ConnectorFailure, (ResidencyStatus, Int)],
     requestData: DesRequestData,
-    uri: String
+    uri: String,
+    requestJson: String
   )(using
     hc: HeaderCarrier
   ): Either[ResidencyStatusFailure, ResidencyStatus] =
     result match {
       case Right((residencyStatus, httpStatus)) =>
-        auditService.audit(DES_AUDIT_TYPE, uri, requestData.successAudit(httpStatus))
+        auditService.audit(DES_AUDIT_TYPE, uri, requestData.successAudit(httpStatus, requestJson))
         Right(residencyStatus)
 
       case Left(failure) =>
@@ -232,7 +233,7 @@ class DesConnector @Inject() (
           case _                                                              => logger.error(line)
         }
 
-        auditService.audit(DES_AUDIT_TYPE, uri, requestData.failureAudit(failure, response.code))
+        auditService.audit(DES_AUDIT_TYPE, uri, requestData.failureAudit(failure, response.code, requestJson))
         Left(response)
     }
 
