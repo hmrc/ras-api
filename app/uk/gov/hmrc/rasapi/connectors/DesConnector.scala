@@ -16,6 +16,7 @@
 
 package uk.gov.hmrc.rasapi.connectors
 
+import org.slf4j.MDC
 import play.api.Logging
 import play.api.libs.json.{JsError, JsObject, JsSuccess, Json}
 import play.api.libs.ws.JsonBodyWritables.writeableOf_JsValue
@@ -49,7 +50,24 @@ class DesConnector @Inject() (
 
   val DES_AUDIT_TYPE: String = "ReliefAtSourceAudit_DES_Response"
 
+  val CorrelationIdMdcKey: String = "correlationId"
+
   private val tag = "[DesConnector][getResidencyStatus]"
+
+  /** Populates the MDC with the correlation information for the duration of a (synchronous) logging block, so the
+    * configured logback pattern can emit `correlationId`/`rid` as structured fields. The id is generated per
+    * downstream call and does not survive the async hop over the HTTP client, so it is set on the thread that logs
+    * rather than relying on execution-context propagation.
+    */
+  private def withCorrelationMdc[A](corrId: String, requestId: Option[String])(block: => A): A = {
+    MDC.put(CorrelationIdMdcKey, corrId)
+    requestId.foreach(MDC.put(HeaderNames.xRequestId, _))
+    try block
+    finally {
+      MDC.remove(CorrelationIdMdcKey)
+      requestId.foreach(_ => MDC.remove(HeaderNames.xRequestId))
+    }
+  }
 
   lazy val desBaseUrl: String                = appContext.servicesConfig.baseUrl("des")
   lazy val error_InternalServerError: String = appContext.internalServerErrorStatus
@@ -95,9 +113,11 @@ class DesConnector @Inject() (
       val requestData = DesRequestData(userId, member.nino, corrId, requestId, retryCount, isBulkRequest)
 
       if (retryCount > 1) {
-        logger.warn(
-          s"$tag Retrying DES call userId=$userId corrId=$corrId attempt=$retryCount ${LogHelper.requestId(hc)}".trim
-        )
+        withCorrelationMdc(corrId, requestId) {
+          logger.warn(
+            s"$tag Retrying DES call userId=$userId corrId=$corrId attempt=$retryCount ${LogHelper.requestId(hc)}".trim
+          )
+        }
       }
 
       sendResidencyStatusRequest(uri, member, desHeaders, requestData) flatMap {
@@ -227,10 +247,12 @@ class DesConnector @Inject() (
 
         val line = failureText(tag, requestData.userId, failure, context = context)
 
-        failure.reason match {
-          case MATCHING_FAILED | DECEASED                                     => logger.info(line)
-          case TOO_MANY_REQUESTS | SERVICE_UNAVAILABLE | DES_FAILURE_RESPONSE => logger.warn(line)
-          case _                                                              => logger.error(line)
+        withCorrelationMdc(requestData.corrId, requestData.requestId) {
+          failure.reason match {
+            case MATCHING_FAILED | DECEASED                                     => logger.info(line)
+            case TOO_MANY_REQUESTS | SERVICE_UNAVAILABLE | DES_FAILURE_RESPONSE => logger.warn(line)
+            case _                                                              => logger.error(line)
+          }
         }
 
         auditService.audit(DES_AUDIT_TYPE, uri, requestData.failureAudit(failure, response.code, requestJson))
