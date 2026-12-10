@@ -61,7 +61,12 @@ class DesConnector @Inject() (
     */
   private def withCorrelationMdc[A](corrId: String, requestId: Option[String])(block: => A): A = {
     MDC.put(CorrelationIdMdcKey, corrId)
-    requestId.foreach(MDC.put(HeaderNames.xRequestId, _))
+    // X-Request-ID is normally owned by bootstrap's MDCFilter for the whole request
+    // Only set/clear it if it isn't already present
+    val managedRequestId: Option[String] =
+      if (Option(MDC.get(HeaderNames.xRequestId)).exists(!_.isBlank)) None else requestId
+
+    managedRequestId.foreach(MDC.put(HeaderNames.xRequestId, _))
     try block
     finally {
       MDC.remove(CorrelationIdMdcKey)
