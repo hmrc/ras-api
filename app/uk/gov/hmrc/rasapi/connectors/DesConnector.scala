@@ -55,22 +55,31 @@ class DesConnector @Inject() (
   private val tag = "[DesConnector][getResidencyStatus]"
 
   /** Populates the MDC with the correlation information for the duration of a (synchronous) logging block, so the
-    * configured logback pattern can emit `correlationId`/`rid` as structured fields. The id is generated per
-    * downstream call and does not survive the async hop over the HTTP client, so it is set on the thread that logs
-    * rather than relying on execution-context propagation.
+    * configured logback pattern can emit `correlationId`/`rid` as structured fields. The correlation id is generated
+    * per downstream call and does not survive the async hop over the HTTP client, so it is set on the thread that
+    * logs rather than relying on execution-context propagation. Each key is only set (and later removed) if it was
+    * not already present, so a value owned upstream — such as the `X-Request-ID` bootstrap's MDCFilter maintains for
+    * the whole request — is never overwritten or stripped from the rest of the request/response chain.
     */
   private def withCorrelationMdc[A](corrId: String, requestId: Option[String])(block: => A): A = {
-    MDC.put(CorrelationIdMdcKey, corrId)
-    // X-Request-ID is normally owned by bootstrap's MDCFilter for the whole request
-    // Only set/clear it if it isn't already present
-    val managedRequestId: Option[String] =
-      if (Option(MDC.get(HeaderNames.xRequestId)).exists(!_.isBlank)) None else requestId
+    // Put a key only if it isn't already in the MDC, and return the key we actually set so it can be
+    // removed afterwards. Keys already present are owned by something upstream (e.g. bootstrap's
+    // MDCFilter owns X-Request-ID for the whole request) and must be left untouched on cleanup.
+    // Add a key only if it isn't already in the MDC, returning whether this call actually added it.
+    def putIfAbsent(key: String, value: String): Boolean =
+      if (Option(MDC.get(key)).forall(_.isBlank)) {
+        MDC.put(key, value)
+        true
+      } else false
 
-    managedRequestId.foreach(MDC.put(HeaderNames.xRequestId, _))
+    val addedCorrelationId = putIfAbsent(CorrelationIdMdcKey, corrId)
+    val addedRequestId     = requestId.exists(putIfAbsent(HeaderNames.xRequestId, _))
+
     try block
     finally {
-      MDC.remove(CorrelationIdMdcKey)
-      requestId.foreach(_ => MDC.remove(HeaderNames.xRequestId))
+      // Remove only the keys this call added, leaving any value owned upstream intact.
+      if (addedCorrelationId) MDC.remove(CorrelationIdMdcKey)
+      if (addedRequestId) MDC.remove(HeaderNames.xRequestId)
     }
   }
 
