@@ -368,7 +368,7 @@ class DesConnectorSpec
         val failureLogs = logs.filter(_.getFormattedMessage.contains("outcome=FAILURE"))
         failureLogs should not be empty
         failureLogs.foreach { event =>
-          event.getMDCPropertyMap.get(defaultConnector.CorrelationIdMdcKey) shouldBe uuid
+          event.getMDCPropertyMap.get(defaultConnector.correlationIdMdcKey) shouldBe uuid
           event.getMDCPropertyMap.get("X-Request-ID")                       shouldBe requestId
         }
       }
