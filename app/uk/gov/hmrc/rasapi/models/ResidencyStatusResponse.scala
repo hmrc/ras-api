@@ -26,7 +26,8 @@ case class ResidencyStatusSuccess(
   deathDateStatus: Option[String],
   deseasedIndicator: Option[Boolean], // typo in the response from DES - do not fix spelling as parsing will break
   currentYearResidencyStatus: String,
-  nextYearResidencyStatus: Option[String]
+  nextYearResidencyStatus: Option[String],
+  statusCheckTimeStamp: Option[String] = None
 )
 
 case class ResidencyStatusFailure(code: String, reason: String)
