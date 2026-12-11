@@ -356,6 +356,23 @@ class DesConnectorSpec
       )
     }
 
+    "put the correlationId and requestId in the MDC of DES log lines, so logback can emit them as fields" in
+      withCaptureOfLoggingFrom(desLogger) { logs =>
+        val requestId                        = "govuk-tax-abc-123"
+        given hcWithRequestId: HeaderCarrier = HeaderCarrier(requestId = Some(RequestId(requestId)))
+
+        stubDesResponse(404, failureBody(ResidencyStatusFailure("STATUS_UNAVAILABLE", noStatusReason)))
+
+        await(defaultConnector.getResidencyStatus(member, userId))
+
+        val failureLogs = logs.filter(_.getFormattedMessage.contains("outcome=FAILURE"))
+        failureLogs should not be empty
+        failureLogs.foreach { event =>
+          event.getMDCPropertyMap.get(defaultConnector.correlationIdMdcKey) shouldBe uuid
+          event.getMDCPropertyMap.get("X-Request-ID")                       shouldBe requestId
+        }
+      }
+
     "return deceased, and audit DECEASED, when DES flags the member as deceased" in
       withCaptureOfLoggingFrom(desLogger) { logs =>
         stubDesResponse(200, successBody(nextYear = Some("Uk"), deceased = Some(true)))

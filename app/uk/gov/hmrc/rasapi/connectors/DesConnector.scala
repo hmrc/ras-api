@@ -16,6 +16,7 @@
 
 package uk.gov.hmrc.rasapi.connectors
 
+import org.slf4j.MDC
 import play.api.Logging
 import play.api.libs.json.{JsError, JsObject, JsSuccess, Json}
 import play.api.libs.ws.JsonBodyWritables.writeableOf_JsValue
@@ -49,7 +50,29 @@ class DesConnector @Inject() (
 
   val DES_AUDIT_TYPE: String = "ReliefAtSourceAudit_DES_Response"
 
+  val correlationIdMdcKey: String = "correlationId"
+
   private val tag = "[DesConnector][getResidencyStatus]"
+
+  private def withCorrelationMdc[A](corrId: String, requestId: Option[String])(block: => A): A = {
+    // Put a key only if it isn't already in the MDC, and return the key we actually set so it can be
+    // removed afterwards
+    def putIfAbsent(key: String, value: String): Boolean =
+      if (Option(MDC.get(key)).forall(_.isBlank)) {
+        MDC.put(key, value)
+        true
+      } else false
+
+    val addedCorrelationId = putIfAbsent(correlationIdMdcKey, corrId)
+    val addedRequestId     = requestId.exists(putIfAbsent(HeaderNames.xRequestId, _))
+
+    try block
+    finally {
+      // Remove only the keys this call added, leaving any value owned upstream intact.
+      if (addedCorrelationId) MDC.remove(correlationIdMdcKey)
+      if (addedRequestId) MDC.remove(HeaderNames.xRequestId)
+    }
+  }
 
   lazy val desBaseUrl: String                = appContext.servicesConfig.baseUrl("des")
   lazy val error_InternalServerError: String = appContext.internalServerErrorStatus
@@ -95,9 +118,11 @@ class DesConnector @Inject() (
       val requestData = DesRequestData(userId, member.nino, corrId, requestId, retryCount, isBulkRequest)
 
       if (retryCount > 1) {
-        logger.warn(
-          s"$tag Retrying DES call userId=$userId corrId=$corrId attempt=$retryCount ${LogHelper.requestId(hc)}".trim
-        )
+        withCorrelationMdc(corrId, requestId) {
+          logger.warn(
+            s"$tag Retrying DES call userId=$userId corrId=$corrId attempt=$retryCount ${LogHelper.requestId(hc)}".trim
+          )
+        }
       }
 
       sendResidencyStatusRequest(uri, member, desHeaders, requestData) flatMap {
@@ -227,10 +252,12 @@ class DesConnector @Inject() (
 
         val line = failureText(tag, requestData.userId, failure, context = context)
 
-        failure.reason match {
-          case MATCHING_FAILED | DECEASED                                     => logger.info(line)
-          case TOO_MANY_REQUESTS | SERVICE_UNAVAILABLE | DES_FAILURE_RESPONSE => logger.warn(line)
-          case _                                                              => logger.error(line)
+        withCorrelationMdc(requestData.corrId, requestData.requestId) {
+          failure.reason match {
+            case MATCHING_FAILED | DECEASED                                     => logger.info(line)
+            case TOO_MANY_REQUESTS | SERVICE_UNAVAILABLE | DES_FAILURE_RESPONSE => logger.warn(line)
+            case _                                                              => logger.error(line)
+          }
         }
 
         auditService.audit(DES_AUDIT_TYPE, uri, requestData.failureAudit(failure, response.code, requestJson))
