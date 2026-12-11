@@ -17,6 +17,7 @@
 package uk.gov.hmrc.rasapi.services
 
 import org.apache.pekko.actor.ActorSystem
+import play.api.Logging
 import org.apache.pekko.stream.Materializer
 import org.mockito.ArgumentCaptor
 import org.mockito.ArgumentMatchers.{eq as Meq, *}
@@ -27,7 +28,6 @@ import org.scalatest.matchers.should.Matchers
 import org.scalatest.wordspec.AnyWordSpecLike
 import org.scalatestplus.mockito.MockitoSugar
 import org.scalatestplus.play.guice.GuiceOneAppPerSuite
-import play.api.Logging
 import play.api.libs.json.{JsObject, Json}
 import play.api.mvc.AnyContentAsEmpty
 import play.api.test.FakeRequest
@@ -36,7 +36,7 @@ import uk.gov.hmrc.http.HeaderCarrier
 import uk.gov.hmrc.mongo.cache.CacheItem
 import uk.gov.hmrc.mongo.test.DefaultPlayMongoRepositorySupport
 import uk.gov.hmrc.rasapi.config.AppContext
-import uk.gov.hmrc.rasapi.connectors.{IntegrationPlatformRouter, UpscanConnector}
+import uk.gov.hmrc.rasapi.connectors.{DesConnector, UpscanConnector}
 import uk.gov.hmrc.rasapi.helpers.ResidencyYearResolver
 import uk.gov.hmrc.rasapi.metrics.Metrics
 import uk.gov.hmrc.rasapi.models.*
@@ -53,6 +53,9 @@ import scala.concurrent.ExecutionContext.Implicits.global
 import scala.concurrent.{ExecutionContext, Future}
 import scala.util.Try
 
+import org.scalatest.concurrent.Eventually
+import org.scalatest.time.{Millis, Seconds, Span}
+
 class FileProcessingServiceSpec
     extends AnyWordSpecLike
     with Matchers
@@ -61,7 +64,11 @@ class FileProcessingServiceSpec
     with MockitoSugar
     with BeforeAndAfter
     with DefaultPlayMongoRepositorySupport[Chunks]
-    with Logging {
+    with Logging
+    with Eventually {
+
+  implicit override val patienceConfig: PatienceConfig =
+    PatienceConfig(timeout = Span(20, Seconds), interval = Span(100, Millis))
 
   given hc: HeaderCarrier = HeaderCarrier()
 
@@ -74,12 +81,12 @@ class FileProcessingServiceSpec
 
   val mockUpscanConnector: UpscanConnector = mock[UpscanConnector]
 
-  val mockIntegrationPlatformRouter: IntegrationPlatformRouter = mock[IntegrationPlatformRouter]
-  val mockSessionCache: RasFilesSessionService                 = mock[RasFilesSessionService]
-  val mockResidencyYearResolver: ResidencyYearResolver         = mock[ResidencyYearResolver]
-  val mockAuditService: AuditService                           = mock[AuditService]
-  val appContext: AppContext                                   = app.injector.instanceOf[AppContext]
-  val metrics: Metrics                                         = app.injector.instanceOf[Metrics]
+  val mockDesConnector: DesConnector                   = mock[DesConnector]
+  val mockSessionCache: RasFilesSessionService         = mock[RasFilesSessionService]
+  val mockResidencyYearResolver: ResidencyYearResolver = mock[ResidencyYearResolver]
+  val mockAuditService: AuditService                   = mock[AuditService]
+  val appContext: AppContext                           = app.injector.instanceOf[AppContext]
+  val metrics: Metrics                                 = app.injector.instanceOf[Metrics]
 
   val STATUS_DECEASED: String                              = "DECEASED"
   val STATUS_MATCHING_FAILED: String                       = "STATUS_UNAVAILABLE"
@@ -94,7 +101,7 @@ class FileProcessingServiceSpec
 
   val SUT: FileProcessingService = new FileProcessingService(
     mockUpscanConnector,
-    mockIntegrationPlatformRouter,
+    mockDesConnector,
     mockResidencyYearResolver,
     mockAuditService,
     mockSessionCache,
@@ -128,9 +135,12 @@ class FileProcessingServiceSpec
   val fileId: String        = "file-id-1234"
   private val newLineRegexp = "(\\r|\\n)"
 
+  when(mockDesConnector.otherUk).thenReturn("otherUKResident")
+  when(mockDesConnector.scotRes).thenReturn("scotResident")
+
   before {
     reset(mockUpscanConnector)
-    reset(mockIntegrationPlatformRouter)
+    reset(mockDesConnector)
     reset(mockResidencyYearResolver)
     reset(mockAuditService)
     reset(mockSessionCache)
@@ -144,7 +154,7 @@ class FileProcessingServiceSpec
 
         val SUT = new FileProcessingService(
           mockUpscanConnector,
-          mockIntegrationPlatformRouter,
+          mockDesConnector,
           mockResidencyYearResolver,
           mockAuditService,
           mockSessionCache,
@@ -165,8 +175,11 @@ class FileProcessingServiceSpec
           override val SERVICE_UNAVAILABLE: String                   = STATUS_SERVICE_UNAVAILABLE
         }
 
-        when(mockUpscanConnector.getUpscanFile(any(), any(), any()))
+        when(mockUpscanConnector.getUpscanFile(any(), any(), any())(using any[HeaderCarrier]))
           .thenReturn(Future.successful(Some(new FileInputStream(testFilePath.toFile))))
+
+        when(mockDesConnector.otherUk).thenReturn("otherUKResident")
+        when(mockDesConnector.scotRes).thenReturn("scotResident")
 
         val expectedResultsFile =
           "National Insurance number,First name,Last name,Date of birth,2017 to 2018 residency status,2018 to 2019 residency status" +
@@ -192,14 +205,19 @@ class FileProcessingServiceSpec
         when(mockSessionCache.updateFileSession(any(), any(), any(), any()))
           .thenReturn(Future.successful(cacheItem))
 
-        when(mockIntegrationPlatformRouter.getResidencyStatus(any[IndividualDetails], any(), any()))
-          .thenReturn(Future.successful(Left(ResidencyStatus("scotResident", Some("otherUKResident")))))
+        when(mockDesConnector.getResidencyStatus(any[IndividualDetails], any(), any())(using any[HeaderCarrier]))
+          .thenReturn(Future.successful(Right(ResidencyStatus("scotResident", Some("otherUKResident")))))
 
         when(mockResidencyYearResolver.isBetweenJanAndApril).thenReturn(true)
 
         SUT.processFile("user1234", callbackData)
 
-        Thread.sleep(5000)
+        // processFile runs in the background with updateFileSession being its last step
+        // wait for this to be called before checking the results
+        eventually {
+          verify(mockSessionCache).updateFileSession(any(), any(), any(), any())
+          ()
+        }
 
         val res    = await(repository.fetchFile(fileId, userId))
         var result = new String("")
@@ -235,7 +253,7 @@ class FileProcessingServiceSpec
 
         val SUT = new FileProcessingService(
           mockUpscanConnector,
-          mockIntegrationPlatformRouter,
+          mockDesConnector,
           mockResidencyYearResolver,
           mockAuditService,
           mockSessionCache,
@@ -256,8 +274,11 @@ class FileProcessingServiceSpec
           override val SERVICE_UNAVAILABLE: String                   = STATUS_SERVICE_UNAVAILABLE
         }
 
-        when(mockUpscanConnector.getUpscanFile(any(), any(), any()))
+        when(mockUpscanConnector.getUpscanFile(any(), any(), any())(using any[HeaderCarrier]))
           .thenReturn(Future.successful(Some(new FileInputStream(testFilePath.toFile))))
+
+        when(mockDesConnector.otherUk).thenReturn("otherUKResident")
+        when(mockDesConnector.scotRes).thenReturn("scotResident")
 
         val expectedResultsFile =
           "National Insurance number,First name,Last name,Date of birth,2018 to 2019 residency status,2019 to 2020 residency status" +
@@ -283,14 +304,17 @@ class FileProcessingServiceSpec
         when(mockSessionCache.updateFileSession(any(), any(), any(), any()))
           .thenReturn(Future.successful(cacheItem))
 
-        when(mockIntegrationPlatformRouter.getResidencyStatus(any[IndividualDetails], any(), any()))
-          .thenReturn(Future.successful(Left(ResidencyStatus("scotResident", Some("scotResident")))))
+        when(mockDesConnector.getResidencyStatus(any[IndividualDetails], any(), any())(using any[HeaderCarrier]))
+          .thenReturn(Future.successful(Right(ResidencyStatus("scotResident", Some("scotResident")))))
 
         when(mockResidencyYearResolver.isBetweenJanAndApril).thenReturn(true)
 
         SUT.processFile("user1234", callbackData)
 
-        Thread.sleep(20000)
+        eventually {
+          verify(mockSessionCache).updateFileSession(any(), any(), any(), any())
+          ()
+        }
 
         val res    = await(repository.fetchFile(fileId, userId))
         var result = new String("")
@@ -325,7 +349,7 @@ class FileProcessingServiceSpec
 
         val SUT = new FileProcessingService(
           mockUpscanConnector,
-          mockIntegrationPlatformRouter,
+          mockDesConnector,
           mockResidencyYearResolver,
           mockAuditService,
           mockSessionCache,
@@ -346,8 +370,11 @@ class FileProcessingServiceSpec
           override val SERVICE_UNAVAILABLE: String                   = STATUS_SERVICE_UNAVAILABLE
         }
 
-        when(mockUpscanConnector.getUpscanFile(any(), any(), any()))
+        when(mockUpscanConnector.getUpscanFile(any(), any(), any())(using any[HeaderCarrier]))
           .thenReturn(Future.successful(Some(new FileInputStream(testFilePath.toFile))))
+
+        when(mockDesConnector.otherUk).thenReturn("otherUKResident")
+        when(mockDesConnector.scotRes).thenReturn("scotResident")
 
         val expectedResultsFile =
           "National Insurance number,First name,Last name,Date of birth,2018 to 2019 residency status" +
@@ -373,14 +400,17 @@ class FileProcessingServiceSpec
         when(mockSessionCache.updateFileSession(any(), any(), any(), any()))
           .thenReturn(Future.successful(cacheItem))
 
-        when(mockIntegrationPlatformRouter.getResidencyStatus(any[IndividualDetails], any(), any()))
-          .thenReturn(Future.successful(Left(ResidencyStatus("otherUKResident", Some("scotResident")))))
+        when(mockDesConnector.getResidencyStatus(any[IndividualDetails], any(), any())(using any[HeaderCarrier]))
+          .thenReturn(Future.successful(Right(ResidencyStatus("otherUKResident", Some("scotResident")))))
 
         when(mockResidencyYearResolver.isBetweenJanAndApril).thenReturn(false)
 
         SUT.processFile("user1234", upscanCallbackData)
 
-        Thread.sleep(20000)
+        eventually {
+          verify(mockSessionCache).updateFileSession(any(), any(), any(), any())
+          ()
+        }
 
         val res    = await(repository.fetchFile(fileId, userId))
         var result = new String("")
@@ -414,7 +444,7 @@ class FileProcessingServiceSpec
 
         val SUT = new FileProcessingService(
           mockUpscanConnector,
-          mockIntegrationPlatformRouter,
+          mockDesConnector,
           mockResidencyYearResolver,
           mockAuditService,
           mockSessionCache,
@@ -435,8 +465,11 @@ class FileProcessingServiceSpec
           override val SERVICE_UNAVAILABLE: String                   = STATUS_SERVICE_UNAVAILABLE
         }
 
-        when(mockUpscanConnector.getUpscanFile(any(), any(), any()))
+        when(mockUpscanConnector.getUpscanFile(any(), any(), any())(using any[HeaderCarrier]))
           .thenReturn(Future.successful(Some(new FileInputStream(testFilePath.toFile))))
+
+        when(mockDesConnector.otherUk).thenReturn("otherUKResident")
+        when(mockDesConnector.scotRes).thenReturn("scotResident")
 
         val expectedResultsFile =
           "National Insurance number,First name,Last name,Date of birth,2017 to 2018 residency status,2018 to 2019 residency status" +
@@ -462,17 +495,21 @@ class FileProcessingServiceSpec
         when(mockSessionCache.updateFileSession(any(), any(), any(), any()))
           .thenReturn(Future.successful(cacheItem))
 
-        when(mockIntegrationPlatformRouter.getResidencyStatus(any[IndividualDetails], any(), any())).thenReturn(
-          Future.successful(
-            Right(ResidencyStatusFailure(code = s"$STATUS_MATCHING_FAILED", reason = s"$STATUS_MATCHING_FAILED"))
+        when(mockDesConnector.getResidencyStatus(any[IndividualDetails], any(), any())(using any[HeaderCarrier]))
+          .thenReturn(
+            Future.successful(
+              Left(ResidencyStatusFailure(code = s"$STATUS_MATCHING_FAILED", reason = s"$STATUS_MATCHING_FAILED"))
+            )
           )
-        )
 
         when(mockResidencyYearResolver.isBetweenJanAndApril).thenReturn(true)
 
         SUT.processFile("user1234", upscanCallbackData)
 
-        Thread.sleep(20000)
+        eventually {
+          verify(mockSessionCache).updateFileSession(any(), any(), any(), any())
+          ()
+        }
 
         val res    = await(repository.fetchFile(fileId, userId))
         var result = new String("")
@@ -506,7 +543,7 @@ class FileProcessingServiceSpec
 
         val SUT = new FileProcessingService(
           mockUpscanConnector,
-          mockIntegrationPlatformRouter,
+          mockDesConnector,
           mockResidencyYearResolver,
           mockAuditService,
           mockSessionCache,
@@ -527,8 +564,11 @@ class FileProcessingServiceSpec
           override val SERVICE_UNAVAILABLE: String                   = STATUS_SERVICE_UNAVAILABLE
         }
 
-        when(mockUpscanConnector.getUpscanFile(any(), any(), any()))
+        when(mockUpscanConnector.getUpscanFile(any(), any(), any())(using any[HeaderCarrier]))
           .thenReturn(Future.successful(Some(new FileInputStream(testFilePath.toFile))))
+
+        when(mockDesConnector.otherUk).thenReturn("otherUKResident")
+        when(mockDesConnector.scotRes).thenReturn("scotResident")
 
         val expectedResultsFile =
           "National Insurance number,First name,Last name,Date of birth,2017 to 2018 residency status,2018 to 2019 residency status" +
@@ -554,15 +594,19 @@ class FileProcessingServiceSpec
         when(mockSessionCache.updateFileSession(any(), any(), any(), any()))
           .thenReturn(Future.successful(cacheItem))
 
-        when(mockIntegrationPlatformRouter.getResidencyStatus(any[IndividualDetails], any(), any())).thenReturn(
-          Future.successful(Right(ResidencyStatusFailure(code = s"$STATUS_DECEASED", reason = s"$STATUS_DECEASED")))
-        )
+        when(mockDesConnector.getResidencyStatus(any[IndividualDetails], any(), any())(using any[HeaderCarrier]))
+          .thenReturn(
+            Future.successful(Left(ResidencyStatusFailure(code = s"$STATUS_DECEASED", reason = s"$STATUS_DECEASED")))
+          )
 
         when(mockResidencyYearResolver.isBetweenJanAndApril).thenReturn(true)
 
         SUT.processFile("user1234", callbackData)
 
-        Thread.sleep(20000)
+        eventually {
+          verify(mockSessionCache).updateFileSession(any(), any(), any(), any())
+          ()
+        }
 
         val res    = await(repository.fetchFile(fileId, userId))
         var result = new String("")
@@ -595,7 +639,7 @@ class FileProcessingServiceSpec
 
         val SUT = new FileProcessingService(
           mockUpscanConnector,
-          mockIntegrationPlatformRouter,
+          mockDesConnector,
           mockResidencyYearResolver,
           mockAuditService,
           mockSessionCache,
@@ -616,8 +660,11 @@ class FileProcessingServiceSpec
           override val SERVICE_UNAVAILABLE: String                   = STATUS_SERVICE_UNAVAILABLE
         }
 
-        when(mockUpscanConnector.getUpscanFile(any(), any(), any()))
+        when(mockUpscanConnector.getUpscanFile(any(), any(), any())(using any[HeaderCarrier]))
           .thenReturn(Future.successful(Some(new FileInputStream(testFilePath.toFile))))
+
+        when(mockDesConnector.otherUk).thenReturn("otherUKResident")
+        when(mockDesConnector.scotRes).thenReturn("scotResident")
 
         val expectedResultsFile =
           "National Insurance number,First name,Last name,Date of birth,2017 to 2018 residency status,2018 to 2019 residency status" +
@@ -643,19 +690,23 @@ class FileProcessingServiceSpec
         when(mockSessionCache.updateFileSession(any(), any(), any(), any()))
           .thenReturn(Future.successful(cacheItem))
 
-        when(mockIntegrationPlatformRouter.getResidencyStatus(any[IndividualDetails], any(), any())).thenReturn(
-          Future.successful(
-            Right(
-              ResidencyStatusFailure(code = s"$STATUS_SERVICE_UNAVAILABLE", reason = s"$STATUS_SERVICE_UNAVAILABLE")
+        when(mockDesConnector.getResidencyStatus(any[IndividualDetails], any(), any())(using any[HeaderCarrier]))
+          .thenReturn(
+            Future.successful(
+              Left(
+                ResidencyStatusFailure(code = s"$STATUS_SERVICE_UNAVAILABLE", reason = s"$STATUS_SERVICE_UNAVAILABLE")
+              )
             )
           )
-        )
 
         when(mockResidencyYearResolver.isBetweenJanAndApril).thenReturn(true)
 
         SUT.processFile("user1234", callbackData)
 
-        Thread.sleep(20000)
+        eventually {
+          verify(mockSessionCache).updateFileSession(any(), any(), any(), any())
+          ()
+        }
 
         val res    = await(repository.fetchFile(fileId, userId))
         var result = new String("")
@@ -695,7 +746,8 @@ class FileProcessingServiceSpec
         val row1        = "Johné,Smithè,AB123456C,1990-02-21".getBytes(StandardCharsets.ISO_8859_1)
         val inputStream = new ByteArrayInputStream(row1)
 
-        when(mockUpscanConnector.getUpscanFile(any(), any(), any())).thenReturn(Future.successful(Some(inputStream)))
+        when(mockUpscanConnector.getUpscanFile(any(), any(), any())(using any[HeaderCarrier]))
+          .thenReturn(Future.successful(Some(inputStream)))
 
         val result = await(SUT.readFile(reference, fileId, userId))
 
@@ -857,8 +909,8 @@ class FileProcessingServiceSpec
 
     "fetch result" when {
       "input row is valid and the date of processing is between january and april" in {
-        when(mockIntegrationPlatformRouter.getResidencyStatus(data, userId, isBulkRequest = true))
-          .thenReturn(Future.successful(Left(ResidencyStatus("otherUKResident", Some("scotResident")))))
+        when(mockDesConnector.getResidencyStatus(data, userId, isBulkRequest = true))
+          .thenReturn(Future.successful(Right(ResidencyStatus("otherUKResident", Some("scotResident")))))
 
         when(mockResidencyYearResolver.isBetweenJanAndApril).thenReturn(true)
 
@@ -868,8 +920,8 @@ class FileProcessingServiceSpec
       }
 
       "input row is valid and the date of processing is between april and december" in {
-        when(mockIntegrationPlatformRouter.getResidencyStatus(data, userId, isBulkRequest = true))
-          .thenReturn(Future.successful(Left(ResidencyStatus("otherUKResident", Some("scotResident")))))
+        when(mockDesConnector.getResidencyStatus(data, userId, isBulkRequest = true))
+          .thenReturn(Future.successful(Right(ResidencyStatus("otherUKResident", Some("scotResident")))))
 
         when(mockResidencyYearResolver.isBetweenJanAndApril).thenReturn(false)
 
@@ -879,16 +931,16 @@ class FileProcessingServiceSpec
       }
 
       "input row matching failed" in {
-        when(mockIntegrationPlatformRouter.getResidencyStatus(data, userId, isBulkRequest = true))
-          .thenReturn(Future.successful(Right(ResidencyStatusFailure(STATUS_MATCHING_FAILED, STATUS_MATCHING_FAILED))))
+        when(mockDesConnector.getResidencyStatus(data, userId, isBulkRequest = true))
+          .thenReturn(Future.successful(Left(ResidencyStatusFailure(STATUS_MATCHING_FAILED, STATUS_MATCHING_FAILED))))
         val inputRow = "AB123456C,John,Smith,1992-02-21"
         val result   = SUT.fetchResult(inputRow, userId, fileId)
         result shouldBe s"AB123456C,John,Smith,1992-02-21,$STATUS_FILE_PROCESSING_MATCHING_FAILED"
       }
 
       "input row returns deceased" in {
-        when(mockIntegrationPlatformRouter.getResidencyStatus(data, userId, isBulkRequest = true))
-          .thenReturn(Future.successful(Right(ResidencyStatusFailure(STATUS_DECEASED, STATUS_DECEASED))))
+        when(mockDesConnector.getResidencyStatus(data, userId, isBulkRequest = true))
+          .thenReturn(Future.successful(Left(ResidencyStatusFailure(STATUS_DECEASED, STATUS_DECEASED))))
         val inputRow = "AB123456C,John,Smith,1992-02-21"
         val result   = SUT.fetchResult(inputRow, userId, fileId)
         result shouldBe s"AB123456C,John,Smith,1992-02-21,$STATUS_FILE_PROCESSING_MATCHING_FAILED"
@@ -906,7 +958,7 @@ class FileProcessingServiceSpec
 
         val testFilePath = getTestFilePath
 
-        when(mockUpscanConnector.getUpscanFile(any(), any(), any()))
+        when(mockUpscanConnector.getUpscanFile(any(), any(), any())(using any[HeaderCarrier]))
           .thenReturn(Future.successful(Some(new FileInputStream(testFilePath.toFile))))
 
         val expectedResultsFile =
@@ -933,14 +985,17 @@ class FileProcessingServiceSpec
         when(mockSessionCache.updateFileSession(any(), any(), any(), any()))
           .thenReturn(Future.successful(cacheItem))
 
-        when(mockIntegrationPlatformRouter.getResidencyStatus(any[IndividualDetails], any(), any()))
-          .thenReturn(Future.successful(Left(ResidencyStatus("otherUKResident", Some("scotResident")))))
+        when(mockDesConnector.getResidencyStatus(any[IndividualDetails], any(), any())(using any[HeaderCarrier]))
+          .thenReturn(Future.successful(Right(ResidencyStatus("otherUKResident", Some("scotResident")))))
 
         when(mockResidencyYearResolver.isBetweenJanAndApril).thenReturn(true)
 
         SUT.processFile("user1234", upscanCallbackData)
 
-        Thread.sleep(5000)
+        eventually {
+          verify(mockSessionCache).updateFileSession(any(), any(), any(), any())
+          ()
+        }
 
         val res    = await(repository.fetchFile(fileId, userId))
         var result = new String("")
