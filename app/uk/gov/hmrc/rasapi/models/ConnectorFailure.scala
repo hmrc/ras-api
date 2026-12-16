@@ -27,8 +27,7 @@ final case class ConnectorFailure(
   parseErrors: Option[String] = None,
   cause: Option[Throwable] = None,
   detail: Option[String] = None, // non-sensitive extra context, e.g. the code from a DES failure body
-  upstreamFailure: Option[ResidencyStatusFailure] =
-    None // failure body returned by DES, passed back to the caller as-is
+  upstreamFailure: Option[ResidencyStatusFailure] = None // failure body returned by DES, passed back to the caller as-is
 ) extends Exception with NoStackTrace {
 
   override def getMessage: String = {

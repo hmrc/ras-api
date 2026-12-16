@@ -718,7 +718,7 @@ class HipConnectorSpec extends IntegrationPlatformConnectorSpec {
     bulkRetryEnabled: Boolean
   ): HipConnector =
     new HipConnector(realHttp, mockAuditService, appContext)(using ExecutionContext.global) {
-      override lazy val baseUrl = s"http://localhost:${server.port()}"
+      override lazy val hipBaseUrl = s"http://localhost:${server.port()}"
 
       override lazy val allowNoNextYearStatus: Boolean = allowNoNextYearStatusEnabled
 

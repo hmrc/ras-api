@@ -17,7 +17,7 @@
 package uk.gov.hmrc.rasapi.connectors
 
 import uk.gov.hmrc.rasapi.config.AppContext
-import uk.gov.hmrc.rasapi.models.{IndividualDetails, ResidencyStatus, ResidencyStatusFailure}
+import uk.gov.hmrc.rasapi.models.{HipPayload, IndividualDetails, ResidencyStatus, ResidencyStatusFailure}
 
 import javax.inject.Inject
 import scala.concurrent.Future
@@ -27,6 +27,13 @@ class IntegrationPlatformRouter @Inject() (
   desConnector: DesConnector,
   hipConnector: HipConnector
 ) {
+
+  val uk       = "Uk"
+  val scot     = "Scottish"
+  val scotRes  = "scotResident"
+  val welsh    = "Welsh"
+  val welshRes = "welshResident"
+  val otherUk  = "otherUKResident"
 
   def getResidencyStatus(
     member: IndividualDetails,

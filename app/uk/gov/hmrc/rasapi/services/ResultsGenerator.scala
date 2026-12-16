@@ -21,7 +21,7 @@ import play.api.libs.json.{JsError, JsSuccess, Json}
 import play.api.mvc.{AnyContent, Request}
 import uk.gov.hmrc.http.HeaderCarrier
 import uk.gov.hmrc.play.audit.http.connector.AuditResult
-import uk.gov.hmrc.rasapi.connectors.{IntegrationPlatformConnector, IntegrationPlatformRouter}
+import uk.gov.hmrc.rasapi.connectors.IntegrationPlatformRouter
 import uk.gov.hmrc.rasapi.helpers.ResidencyYearResolver
 import uk.gov.hmrc.rasapi.models.*
 
@@ -61,7 +61,7 @@ trait ResultsGenerator extends Logging {
         )
 
         result match {
-          case Right(residencyStatus)       =>
+          case Left(residencyStatus)         =>
             val resStatus =
               if (residencyYearResolver.isBetweenJanAndApril) {
                 updateResidencyResponse(residencyStatus)
@@ -76,7 +76,7 @@ trait ResultsGenerator extends Logging {
               fileId = fileId
             )
             inputRow + comma + resStatus.toString
-          case Left(residencyStatusFailure) =>
+          case Right(residencyStatusFailure) =>
             auditResponse(
               failureReason = Some(residencyStatusFailure.code.replace(MATCHING_FAILED, "MATCHING_FAILED")),
               nino = memberDetails.nino,
@@ -112,7 +112,7 @@ trait ResultsGenerator extends Logging {
   private def updateResidencyResponse(residencyStatus: ResidencyStatus): ResidencyStatus =
 
     if (getCurrentDate.isBefore(LocalDate.of(2018, 4, 6)) && allowDefaultRUK) {
-      residencyStatus.copy(currentYearResidencyStatus = IntegrationPlatformConnector.otherUk)
+      residencyStatus.copy(currentYearResidencyStatus = integrationPlatformRouter.otherUk)
     } else {
       residencyStatus
     }

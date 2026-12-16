@@ -30,7 +30,15 @@ case class ResidencyStatusSuccess(
   statusCheckTimeStamp: Option[String] = None
 )
 
+object ResidencyStatusSuccess {
+  given successFormats: OFormat[ResidencyStatusSuccess] = Json.format[ResidencyStatusSuccess]
+}
+
 case class ResidencyStatusFailure(code: String, reason: String)
+
+object ResidencyStatusFailure {
+  given failureFormats: OFormat[ResidencyStatusFailure] = Json.format[ResidencyStatusFailure]
+}
 
 object ResidencyStatusFormats {
   given successFormats: OFormat[ResidencyStatusSuccess] = Json.format[ResidencyStatusSuccess]
