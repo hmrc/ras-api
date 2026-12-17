@@ -16,16 +16,30 @@
 
 package uk.gov.hmrc.rasapi.utils
 
+import uk.gov.hmrc.http.HeaderCarrier
+
 import java.util.UUID.randomUUID
 import javax.inject.Inject
 
 class CorrelationIdGenerator @Inject() () {
 
+  // Header used by RAS-Frontend to pass the correlation ID
+  val correlationIdHeader: String = "CorrelationId"
+
+  // The expected shape of a correlation ID: a standard 8-4-4-4-12 hex UUID (the shape DES requires downstream)
+  private val UuidRegex = "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$".r
+
+  // Generates a new UUID
   def generateNewUUID: String = randomUUID.toString
 
-  /** A fresh v4 UUID correlation id for a downstream call. The originating request is tied to this id through the
-    * requestId that is logged and audited alongside it
-    */
-  def correlationId: String = generateNewUUID
+  // Gets the correlation ID from the incoming request headers
+  private def incomingCorrelationId(using hc: HeaderCarrier): Option[String] =
+    hc.otherHeaders.collectFirst { case (name, value) if name.equalsIgnoreCase(correlationIdHeader) => value }
+
+  // Reuses the ras-frontend correlation ID if it is a valid UUID; otherwise, generates a new one.
+  def correlationId(using hc: HeaderCarrier): String =
+    incomingCorrelationId.filter(isValid).getOrElse(generateNewUUID)
+
+  private def isValid(id: String): Boolean = UuidRegex.matches(id)
 
 }
