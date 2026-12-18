@@ -51,7 +51,7 @@ class HipConnector @Inject() (
   val welshRes = "welshResident"
   val otherUk  = "otherUKResident"
 
-  protected val HIP_AUDIT_TYPE: String = "ReliefAtSourceAudit_DES_Response"
+  protected[connectors] val HIP_AUDIT_TYPE: String = "ReliefAtSourceAudit_DES_Response"
 
   private val tag = "[HipConnector][getResidencyStatus]"
 
@@ -236,7 +236,7 @@ class HipConnector @Inject() (
 
         failure.reason match {
           case MATCHING_FAILED | DECEASED                                     => logger.info(line)
-          case TOO_MANY_REQUESTS | SERVICE_UNAVAILABLE | DES_FAILURE_RESPONSE => logger.warn(line)
+          case TOO_MANY_REQUESTS | SERVICE_UNAVAILABLE | HIP_FAILURE_RESPONSE => logger.warn(line)
           case _                                                              => logger.error(line)
         }
 

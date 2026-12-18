@@ -16,30 +16,40 @@
 
 package uk.gov.hmrc.rasapi.connectors
 
+import ch.qos.logback.classic.Level
+import ch.qos.logback.classic.spi.ILoggingEvent
 import com.github.tomakehurst.wiremock.client.WireMock.*
 import com.github.tomakehurst.wiremock.http.Fault
 import com.github.tomakehurst.wiremock.stubbing.Scenario.STARTED
+import org.mockito.ArgumentCaptor
+import org.mockito.ArgumentMatchers.{any, eq as eqTo}
+import org.mockito.Mockito.{atLeastOnce, reset, verify}
+import org.scalatest.BeforeAndAfterEach
 import org.scalatest.concurrent.Eventually
 import org.scalatest.matchers.should.Matchers
 import org.scalatest.time.{Millis, Seconds, Span}
 import org.scalatest.wordspec.AnyWordSpecLike
 import org.scalatestplus.mockito.MockitoSugar
 import org.scalatestplus.play.guice.GuiceOneAppPerSuite
-import play.api.Application
+import play.api.{Application, Logger}
 import play.api.inject.guice.GuiceApplicationBuilder
 import play.api.libs.json.{JsValue, Json, OFormat}
 import play.api.test.Helpers.{await, defaultAwaitTimeout}
 import uk.gov.hmrc.http.*
 import uk.gov.hmrc.play.bootstrap.config.ServicesConfig
 import uk.gov.hmrc.play.bootstrap.http.HttpClientV2Provider
+import uk.gov.hmrc.play.bootstrap.tools.LogCapturing
 import uk.gov.hmrc.rasapi.config.AppContext
 import uk.gov.hmrc.rasapi.models.*
 import uk.gov.hmrc.rasapi.services.AuditService
-import uk.gov.hmrc.rasapi.utils.WireMockHelper
+import uk.gov.hmrc.rasapi.utils.{CorrelationIdGenerator, WireMockHelper}
 
+import java.net.ServerSocket
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import scala.concurrent.ExecutionContext
+import scala.jdk.CollectionConverters.*
+import scala.util.Using
 
 class HipConnectorSpec
     extends AnyWordSpecLike
@@ -47,7 +57,9 @@ class HipConnectorSpec
     with GuiceOneAppPerSuite
     with MockitoSugar
     with WireMockHelper
-    with Eventually {
+    with Eventually
+    with BeforeAndAfterEach
+    with LogCapturing {
 
   override def fakeApplication(): Application =
     new GuiceApplicationBuilder()
@@ -57,46 +69,53 @@ class HipConnectorSpec
       )
       .build()
 
+  override def beforeEach(): Unit = {
+    super.beforeEach()
+    reset(mockAuditService)
+  }
+
   given hc: HeaderCarrier = HeaderCarrier()
 
-  val mockAuditService: AuditService            = mock[AuditService]
-  given format: OFormat[ResidencyStatusSuccess] = ResidencyStatusFormats.successFormats
+  given successFormat: OFormat[ResidencyStatusSuccess] = ResidencyStatusFormats.successFormats
+  given failureFormat: OFormat[ResidencyStatusFailure] = ResidencyStatusFormats.failureFormats
 
-  val servicesConfig: ServicesConfig = app.injector.instanceOf[ServicesConfig]
-  val appContext: AppContext         = app.injector.instanceOf[AppContext]
+  val mockAuditService: AuditService = mock[AuditService]
 
+  val servicesConfig: ServicesConfig      = app.injector.instanceOf[ServicesConfig]
+  val appContext: AppContext              = app.injector.instanceOf[AppContext]
   lazy val realHttp: HttpClientV2Provider = app.injector.instanceOf[HttpClientV2Provider]
 
   val uuid = "123e4567-e89b-42d3-a456-556642440000"
-
-  lazy val hipConnector: HipConnector = createIntegrationPlatformConnector()
-
-  lazy val hipPath: String = "/paye/person/regional-residency-status"
-
-  def createIntegrationPlatformConnector(
-    allowNoNextYearStatusEnabled: Boolean = true,
-    retryEnabled: Boolean = true,
-    bulkRetryEnabled: Boolean = false
-  ): HipConnector =
-    new HipConnector(realHttp, mockAuditService, appContext)(using ExecutionContext.global) {
-      override lazy val hipBaseUrl = s"http://localhost:${server.port()}"
-
-      override lazy val allowNoNextYearStatus: Boolean = allowNoNextYearStatusEnabled
-
-      override lazy val retryLimit: Int = 3
-      override lazy val retryDelay: Int = 500
-
-      override lazy val isRetryEnabled: Boolean     = retryEnabled
-      override lazy val isBulkRetryEnabled: Boolean = bulkRetryEnabled
-
-      override def generateNewUUID: String = uuid
-    }
+  val userId = "A123456"
+  val hipUrl = "/paye/person/regional-residency-status"
 
   val formatter: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd")
 
-  val individualDetails = IndividualDetails("AB123456C", "JOHN", "Lewis", LocalDate.parse("1990-02-21", formatter))
-
-  val userId = "A123456"
+  val fixedCorrelationIdGenerator: CorrelationIdGenerator = new CorrelationIdGenerator {
+    override def generateNewUUID: String = uuid
+  }
+  
+  lazy val hipConnector: HipConnector = createHipConnector()
+  lazy val hipLogger: Logger              = Logger(hipConnector.getClass)
+  
+  def createHipConnector(
+    allowNoNextYearStatusEnabled: Boolean = true,
+    retryEnabled: Boolean = true,
+    bulkRetryEnabled: Boolean = false,
+    baseUrl: String = s"http://localhost:${server.port()}"
+  ): HipConnector =
+    new HipConnector(realHttp, mockAuditService, appContext, fixedCorrelationIdGenerator)(using
+      ExecutionContext.global
+    ) {
+      override lazy val hipBaseUrl: String             = baseUrl
+      override lazy val allowNoNextYearStatus: Boolean = allowNoNextYearStatusEnabled
+      override lazy val retryLimit: Int = 3
+      override lazy val retryDelay: Int = 500
+      override lazy val isRetryEnabled: Boolean     = retryEnabled
+      override lazy val isBulkRetryEnabled: Boolean = bulkRetryEnabled
+    }
+  
+  val member = IndividualDetails("AB123456C", "JOHN", "Lewis", LocalDate.parse("1990-02-21", formatter))
 
   val residencyStatus: ResidencyStatus =
     ResidencyStatus(currentYearResidencyStatus = "scotResident", nextYearForecastResidencyStatus = Some("scotResident"))
@@ -132,7 +151,7 @@ class HipConnectorSpec
 
     server.verify(
       expectedCount,
-      postRequestedFor(urlEqualTo(hipPath))
+      postRequestedFor(urlEqualTo(hipUrl))
         .withHeader("Authorization", matching("Basic .+"))
         .withHeader("Content-Type", containing("application/json"))
         .withHeader("correlationId", equalTo(uuid))
@@ -150,7 +169,7 @@ class HipConnectorSpec
     body: String = ""
   ): Unit =
     server.stubFor(
-      post(urlEqualTo(hipPath))
+      post(urlEqualTo(hipUrl))
         .willReturn(
           aResponse()
             .withStatus(status)
@@ -166,11 +185,11 @@ class HipConnectorSpec
       stubbedEither.foreach(stubbingFunc => stubbingFunc())
 
   def testAndVerifyFailureResponse(
-    connector: HipConnector,
-    expectedErrorResponse: ResidencyStatusFailure,
-    individualDetails: IndividualDetails = individualDetails,
-    isBulkRequest: Boolean = false,
-    expectedCount: Int = 1
+                                    connector: HipConnector,
+                                    expectedErrorResponse: ResidencyStatusFailure,
+                                    individualDetails: IndividualDetails = member,
+                                    isBulkRequest: Boolean = false,
+                                    expectedCount: Int = 1
   )(stubbedHipResponse: Either[(Int, String), () => Unit]): Unit = {
 
     stubEither(stubbedHipResponse)
@@ -197,7 +216,47 @@ class HipConnectorSpec
     verifyHipPost(individualDetails, expectedCount)
   }
 
-  s"HIP Connector getResidencyStatus with matching" should {
+  def hipAudits(): List[Map[String, String]] = {
+    val captor: ArgumentCaptor[Map[String, String]] = ArgumentCaptor.forClass(classOf[Map[String, String]])
+
+    verify(mockAuditService, atLeastOnce())
+      .audit(eqTo(hipConnector.HIP_AUDIT_TYPE), any[String], captor.capture())(using any[HeaderCarrier])
+
+    captor.getAllValues.asScala.toList
+  }
+
+  def baseAuditFields(attempt: Int, outcome: String, requestSource: String = "API"): Map[String, String] = Map(
+    "downstreamService" -> "DES",
+    "userIdentifier" -> userId,
+    "nino" -> member.nino,
+    "correlationId" -> uuid,
+    "requestSource" -> requestSource,
+    "attempt" -> attempt.toString,
+    "outcome" -> outcome
+  )
+
+  def assertSingleFailureAudit(audits: List[Map[String, String]], fields: (String, String)*): Unit = {
+    audits should have size 1
+    audits.head should contain allElementsOf baseAuditFields(attempt = 1, outcome = "FAILURE") ++ fields
+  }
+
+  def assertFailureAuditPerAttempt(
+                                    audits: List[Map[String, String]],
+                                    attempts: Int,
+                                    fields: (String, String)*
+                                  ): Unit = {
+    audits.map(_("attempt")) shouldBe (1 to attempts).map(_.toString).toList
+    audits.foreach(_ should contain allElementsOf Map("outcome" -> "FAILURE", "correlationId" -> uuid) ++ fields)
+  }
+
+  def messages(logs: List[ILoggingEvent]): List[String] = logs.map(_.getFormattedMessage)
+
+  def messagesAt(level: Level, logs: List[ILoggingEvent]): List[String] =
+    logs.filter(_.getLevel == level).map(_.getFormattedMessage)
+
+  val tag = "[DesConnector][getResidencyStatus]"
+
+  "HIP Connector getResidencyStatus with matching" should {
 
     "handle 200 successful response" when {
 
@@ -216,7 +275,17 @@ class HipConnectorSpec
           IndividualDetails("AB123456C", "JOHN", "SMITH", LocalDate.parse("1990-02-21", formatter))
         val expectedResult    = ResidencyStatus("otherUKResident", Some("scotResident"))
 
-        testAndVerifySuccessResponse(hipConnector, individualDetails, successResponse, expectedResult)
+        withCaptureOfLoggingFrom(hipLogger) { logs =>
+          testAndVerifySuccessResponse(hipConnector, individualDetails, successResponse, expectedResult)
+
+          val audits = hipAudits()
+          audits should have size 1
+          audits.head should contain allElementsOf baseAuditFields(attempt = 1, outcome = "SUCCESS") +
+            ("httpStatus" -> "200")
+
+          // success is visible through the audit only, to keep bulk-file log volume down
+          logs shouldBe empty
+        }
       }
 
       "CY and CYPlusOne is present for a Welsh resident" in {
@@ -304,7 +373,7 @@ class HipConnectorSpec
             val errorResponse = ResidencyStatusFailure("INTERNAL_SERVER_ERROR", "Internal server error.")
 
             server.stubFor(
-              post(urlEqualTo(hipPath))
+              post(urlEqualTo(hipUrl))
                 .inScenario(scenarioName)
                 .whenScenarioStateIs(STARTED)
                 .willReturn(
@@ -317,7 +386,7 @@ class HipConnectorSpec
             )
 
             server.stubFor(
-              post(urlEqualTo(hipPath))
+              post(urlEqualTo(hipUrl))
                 .inScenario(scenarioName)
                 .whenScenarioStateIs("Second Request")
                 .willReturn(
@@ -345,7 +414,7 @@ class HipConnectorSpec
           statusCheckTimeStamp = Some("2027-08-24T14:15:22Z")
         )
 
-        val connector = createIntegrationPlatformConnector(allowNoNextYearStatusEnabled = false)
+        val connector = createHipConnector(allowNoNextYearStatusEnabled = false)
         testAndVerifyFailureResponse(connector, errorResponse)(
           Left(200, Json.toJson(stubbedSuccessResponse).toString())
         )
@@ -457,7 +526,7 @@ class HipConnectorSpec
       "CYPlusOne is present and bulk retry is false and retry enabled is false" in {
 
         val errorResponse = ResidencyStatusFailure("TOO_MANY_REQUESTS", "Too Many Requests.")
-        val connector     = createIntegrationPlatformConnector(retryEnabled = false)
+        val connector     = createHipConnector(retryEnabled = false)
         testAndVerifyFailureResponse(connector, errorResponse, isBulkRequest = true)(
           Left(429, Json.toJson(errorResponse).toString())
         )
@@ -491,7 +560,7 @@ class HipConnectorSpec
     s"handle GatewayTimeoutException when HIP request times out" in {
 
       server.stubFor(
-        post(urlEqualTo(hipPath))
+        post(urlEqualTo(hipUrl))
           .willReturn(
             aResponse()
               .withStatus(200)
@@ -513,14 +582,14 @@ class HipConnectorSpec
     }
 
     s"handle unexpected connection failure from HIP" in {
-      val connector = createIntegrationPlatformConnector(retryEnabled = false)
+      val connector = createHipConnector(retryEnabled = false)
       testAndVerifyFailureResponse(
         connector,
         ResidencyStatusFailure("INTERNAL_SERVER_ERROR", "Internal server error.")
       )(
         Right(() =>
           server.stubFor(
-            post(urlEqualTo(hipPath))
+            post(urlEqualTo(hipUrl))
               .willReturn(
                 aResponse()
                   .withFault(Fault.CONNECTION_RESET_BY_PEER)
@@ -560,7 +629,7 @@ class HipConnectorSpec
         val scenarioName = "retry-429-then-success"
 
         server.stubFor(
-          post(urlEqualTo(hipPath))
+          post(urlEqualTo(hipUrl))
             .inScenario(scenarioName)
             .whenScenarioStateIs(STARTED)
             .willReturn(
@@ -573,7 +642,7 @@ class HipConnectorSpec
         )
 
         server.stubFor(
-          post(urlEqualTo(hipPath))
+          post(urlEqualTo(hipUrl))
             .inScenario(scenarioName)
             .whenScenarioStateIs("Second Request")
             .willReturn(

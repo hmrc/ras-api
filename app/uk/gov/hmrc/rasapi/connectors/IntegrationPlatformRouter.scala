@@ -16,6 +16,8 @@
 
 package uk.gov.hmrc.rasapi.connectors
 
+import uk.gov.hmrc.http.HeaderCarrier
+import uk.gov.hmrc.play.bootstrap.backend.controller.BackendHeaderCarrierProvider
 import uk.gov.hmrc.rasapi.config.AppContext
 import uk.gov.hmrc.rasapi.models.{HipPayload, IndividualDetails, ResidencyStatus, ResidencyStatusFailure}
 
@@ -26,7 +28,7 @@ class IntegrationPlatformRouter @Inject() (
   context: AppContext,
   desConnector: DesConnector,
   hipConnector: HipConnector
-) {
+) extends BackendHeaderCarrierProvider {
 
   val uk       = "Uk"
   val scot     = "Scottish"
@@ -39,11 +41,10 @@ class IntegrationPlatformRouter @Inject() (
     member: IndividualDetails,
     userId: String,
     isBulkRequest: Boolean = false
-  ): Future[Either[ResidencyStatus, ResidencyStatusFailure]] =
+  )(using hc: HeaderCarrier): Future[Either[ResidencyStatusFailure, ResidencyStatus]] =
 
     if (context.isHip5161Enabled)
       hipConnector.getResidencyStatus(member, userId, isBulkRequest)
     else
       desConnector.getResidencyStatus(member, userId, isBulkRequest)
-
 }
