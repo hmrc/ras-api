@@ -26,10 +26,19 @@ case class ResidencyStatusSuccess(
   deathDateStatus: Option[String],
   deseasedIndicator: Option[Boolean], // typo in the response from DES - do not fix spelling as parsing will break
   currentYearResidencyStatus: String,
-  nextYearResidencyStatus: Option[String]
+  nextYearResidencyStatus: Option[String],
+  statusCheckTimeStamp: Option[String] = None
 )
 
+object ResidencyStatusSuccess {
+  given successFormats: OFormat[ResidencyStatusSuccess] = Json.format[ResidencyStatusSuccess]
+}
+
 case class ResidencyStatusFailure(code: String, reason: String)
+
+object ResidencyStatusFailure {
+  given failureFormats: OFormat[ResidencyStatusFailure] = Json.format[ResidencyStatusFailure]
+}
 
 object ResidencyStatusFormats {
   given successFormats: OFormat[ResidencyStatusSuccess] = Json.format[ResidencyStatusSuccess]

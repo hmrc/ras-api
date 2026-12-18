@@ -221,8 +221,7 @@ class DesConnector @Inject() (
         case DECEASED                                         => ResidencyStatusFailure(error_Deceased, noStatus)
         case TOO_MANY_REQUESTS                                => ResidencyStatusFailure(error_TooManyRequests, "Too Many Requests.")
         case SERVICE_UNAVAILABLE                              => ResidencyStatusFailure(error_ServiceUnavailable, "Service unavailable")
-        case BAD_REQUEST | TIMEOUT | MISSING_NEXT_YEAR_STATUS =>
-          ResidencyStatusFailure(error_DoNotReProcess, internalError)
+        case BAD_REQUEST | TIMEOUT | MISSING_NEXT_YEAR_STATUS => ResidencyStatusFailure(error_DoNotReProcess, internalError)
         case _                                                => ResidencyStatusFailure(error_InternalServerError, internalError)
       }
     }

@@ -20,7 +20,7 @@ import play.api.Logging
 import play.api.mvc.{AnyContent, Request}
 import uk.gov.hmrc.http.HeaderCarrier
 import uk.gov.hmrc.rasapi.config.AppContext
-import uk.gov.hmrc.rasapi.connectors.{DesConnector, UpscanConnector}
+import uk.gov.hmrc.rasapi.connectors.{IntegrationPlatformRouter, UpscanConnector}
 import uk.gov.hmrc.rasapi.helpers.ResidencyYearResolver
 import uk.gov.hmrc.rasapi.metrics.Metrics
 import uk.gov.hmrc.rasapi.models.{ResultsFileMetaData, UpscanCallbackData}
@@ -34,7 +34,7 @@ import scala.util.{Failure, Success, Try}
 
 class FileProcessingService @Inject() (
   val fileUploadConnector: UpscanConnector,
-  val desConnector: DesConnector,
+  val integrationPlatformRouter: IntegrationPlatformRouter,
   val residencyYearResolver: ResidencyYearResolver,
   val auditService: AuditService,
   val sessionCacheService: RasFilesSessionService,
