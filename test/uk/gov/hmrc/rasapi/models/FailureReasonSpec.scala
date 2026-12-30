@@ -29,6 +29,7 @@ class FailureReasonSpec extends AnyWordSpec with Matchers {
         "DECEASED",
         "MISSING_NEXT_YEAR_STATUS",
         "DES_FAILURE_RESPONSE",
+        "HIP_FAILURE_RESPONSE",
         "TOO_MANY_REQUESTS",
         "SERVICE_UNAVAILABLE",
         "TIMEOUT",
@@ -44,7 +45,7 @@ class FailureReasonSpec extends AnyWordSpec with Matchers {
     }
 
     "have 12 values" in {
-      FailureReason.values.length shouldBe 15
+      FailureReason.values.length shouldBe 16
     }
 
     "resolve a value by name with valueOf" in {

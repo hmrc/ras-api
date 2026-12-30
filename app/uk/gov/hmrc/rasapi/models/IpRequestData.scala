@@ -16,21 +16,33 @@
 
 package uk.gov.hmrc.rasapi.models
 
-import uk.gov.hmrc.rasapi.services.DesAuditData
+import uk.gov.hmrc.rasapi.services.IpAuditData
 
-case class DesRequestData(
+case class IpRequestData(
   userId: String,
   nino: NINO,
   corrId: String,
   requestId: Option[String],
   number: Int,
-  isBulkRequest: Boolean
+  isBulkRequest: Boolean,
+  ipName: String
 ) {
 
   def successAudit(httpStatus: Int, requestJson: String): Map[String, String] =
-    DesAuditData.success(userId, nino, corrId, requestId, number, isBulkRequest, httpStatus, requestJson)
+    IpAuditData.success(userId, nino, corrId, requestId, number, isBulkRequest, ipName, httpStatus, requestJson)
 
   def failureAudit(failure: ConnectorFailure, responseCode: String, requestJson: String): Map[String, String] =
-    DesAuditData.failure(userId, nino, corrId, requestId, number, isBulkRequest, failure, responseCode, requestJson)
+    IpAuditData.failure(
+      userId,
+      nino,
+      corrId,
+      requestId,
+      number,
+      isBulkRequest,
+      ipName,
+      failure,
+      responseCode,
+      requestJson
+    )
 
 }
