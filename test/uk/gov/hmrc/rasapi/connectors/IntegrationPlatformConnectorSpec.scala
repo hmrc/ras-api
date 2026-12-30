@@ -18,10 +18,9 @@ package uk.gov.hmrc.rasapi.connectors
 
 import ch.qos.logback.classic.Level
 import ch.qos.logback.classic.spi.ILoggingEvent
-import com.github.tomakehurst.wiremock.client.WireMock.{
-  aResponse, containing, equalTo, equalToJson, post, postRequestedFor, urlEqualTo
-}
+import com.github.tomakehurst.wiremock.client.WireMock.*
 import com.github.tomakehurst.wiremock.http.Fault
+import com.github.tomakehurst.wiremock.matching.RequestPatternBuilder
 import com.github.tomakehurst.wiremock.stubbing.Scenario.STARTED
 import org.mockito.ArgumentCaptor
 import org.mockito.ArgumentMatchers.{any, eq as eqTo}
@@ -33,15 +32,16 @@ import org.scalatest.time.{Millis, Seconds, Span}
 import org.scalatest.wordspec.AnyWordSpecLike
 import org.scalatestplus.mockito.MockitoSugar
 import org.scalatestplus.play.guice.GuiceOneAppPerSuite
-import play.api.{Application, Logger}
 import play.api.inject.guice.GuiceApplicationBuilder
 import play.api.libs.json.{JsValue, Json, OFormat}
 import play.api.test.Helpers.{await, defaultAwaitTimeout}
+import play.api.{Application, Logger}
 import uk.gov.hmrc.http.*
 import uk.gov.hmrc.play.bootstrap.config.ServicesConfig
 import uk.gov.hmrc.play.bootstrap.http.HttpClientV2Provider
 import uk.gov.hmrc.play.bootstrap.tools.LogCapturing
 import uk.gov.hmrc.rasapi.config.AppContext
+import uk.gov.hmrc.rasapi.connectors.IntegrationPlatformConnector.{DES_AUDIT_TYPE, HIP_AUDIT_TYPE}
 import uk.gov.hmrc.rasapi.models.*
 import uk.gov.hmrc.rasapi.services.AuditService
 import uk.gov.hmrc.rasapi.utils.{CorrelationIdGenerator, WireMockHelper}
@@ -53,7 +53,7 @@ import scala.concurrent.ExecutionContext
 import scala.jdk.CollectionConverters.*
 import scala.util.Using
 
-class DesConnectorSpec
+trait IntegrationPlatformConnectorSpec
     extends AnyWordSpecLike
     with Matchers
     with GuiceOneAppPerSuite
@@ -63,12 +63,14 @@ class DesConnectorSpec
     with BeforeAndAfterEach
     with LogCapturing {
 
+  def applicationBuilder(): GuiceApplicationBuilder = GuiceApplicationBuilder()
+    .configure(
+      "play.ws.timeout.request" -> "1s",
+      "play.ws.timeout.idle"    -> "1s"
+    )
+
   override def fakeApplication(): Application =
-    new GuiceApplicationBuilder()
-      .configure(
-        "play.ws.timeout.request" -> "1s",
-        "play.ws.timeout.idle"    -> "1s"
-      )
+    applicationBuilder()
       .build()
 
   override def beforeEach(): Unit = {
@@ -89,7 +91,7 @@ class DesConnectorSpec
 
   val uuid   = "123e4567-e89b-42d3-a456-556642440000"
   val userId = "A123456"
-  val desUrl = "/individuals/residency-status/"
+  val ipUrl  = "/individuals/residency-status/"
 
   val formatter: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd")
 
@@ -97,24 +99,30 @@ class DesConnectorSpec
     override def generateNewUUID: String = uuid
   }
 
-  lazy val defaultConnector: DesConnector = createDesConnector()
-  lazy val desLogger: Logger              = Logger(defaultConnector.getClass)
+  lazy val defaultConnector: IntegrationPlatformConnector = createIpConnector()
+  lazy val ipLogger: Logger                               = Logger(defaultConnector.getClass)
 
-  def createDesConnector(
+  def ipName: String
+
+  def ipAuditType: String
+
+  def createIpConnector(
     allowNoNextYearStatusEnabled: Boolean = true,
     retryEnabled: Boolean = true,
     bulkRetryEnabled: Boolean = false,
     baseUrl: String = s"http://localhost:${server.port()}"
-  ): DesConnector =
-    new DesConnector(realHttp, mockAuditService, appContext, fixedCorrelationIdGenerator)(using
+  ): IntegrationPlatformConnector =
+    new IntegrationPlatformConnector(realHttp, mockAuditService, appContext, fixedCorrelationIdGenerator)(using
       ExecutionContext.global
     ) {
-      override lazy val desBaseUrl: String             = baseUrl
+      override lazy val ipBaseUrl: String              = baseUrl
       override lazy val allowNoNextYearStatus: Boolean = allowNoNextYearStatusEnabled
       override lazy val retryLimit: Int                = 3
       override lazy val retryDelay: Int                = 500
       override lazy val desUrlHeaderEnv: String        = "DES HEADER"
       override lazy val desAuthToken: String           = "DES AUTH TOKEN"
+      override lazy val hipAuthToken: String           = "HIP AUTH TOKEN"
+      override lazy val hipReceiptDate: String         = "HIP X RECEIPT DATE"
       override lazy val isRetryEnabled: Boolean        = retryEnabled
       override lazy val isBulkRetryEnabled: Boolean    = bulkRetryEnabled
     }
@@ -147,9 +155,9 @@ class DesConnectorSpec
 
   def failureBody(failure: ResidencyStatusFailure): String = Json.toJson(failure).toString()
 
-  def stubDesResponse(status: Int, body: String = ""): Unit =
+  def stubIpResponse(status: Int, body: String = ""): Unit =
     server.stubFor(
-      post(urlEqualTo(desUrl))
+      post(urlEqualTo(ipUrl))
         .willReturn(
           aResponse()
             .withStatus(status)
@@ -159,24 +167,41 @@ class DesConnectorSpec
     )
 
   // first call returns 429, every subsequent call returns 200 with the given body
-  def stubDes429ThenSuccess(scenarioName: String, body: String): Unit = {
+  def stubIp429ThenSuccess(scenarioName: String, body: String): Unit = {
     server.stubFor(
-      post(urlEqualTo(desUrl))
+      post(urlEqualTo(ipUrl))
         .inScenario(scenarioName)
         .whenScenarioStateIs(STARTED)
         .willReturn(aResponse().withStatus(429).withHeader("Content-Type", "application/json"))
         .willSetStateTo("Second Request")
     )
     server.stubFor(
-      post(urlEqualTo(desUrl))
+      post(urlEqualTo(ipUrl))
         .inScenario(scenarioName)
         .whenScenarioStateIs("Second Request")
         .willReturn(aResponse().withStatus(200).withHeader("Content-Type", "application/json").withBody(body))
     )
   }
 
-  def verifyDesPost(expectedCount: Int = 1): Unit = {
-    val expectedDesPayload: JsValue = Json.obj(
+  def stubHeaders(requestPatternBuilder: RequestPatternBuilder): RequestPatternBuilder =
+    if (appContext.hip6xxxEnabled)
+      requestPatternBuilder
+        .withHeader("Authorization", equalTo("Basic HIP AUTH TOKEN"))
+        .withHeader("Content-Type", containing("application/json"))
+        .withHeader("CorrelationId", equalTo(uuid))
+        .withHeader("gov-uk-originator-id", equalTo("HIP_ORIGIN"))
+        .withHeader("X-Receipt-Date", equalTo("HIP X RECEIPT DATE"))
+        .withHeader("X-Transmitting-System", equalTo("HIP"))
+    else
+      requestPatternBuilder
+        .withHeader("Environment", equalTo("DES HEADER"))
+        .withHeader("OriginatorId", equalTo("DA_RAS"))
+        .withHeader("Authorization", equalTo("Bearer DES AUTH TOKEN"))
+        .withHeader("Content-Type", containing("application/json"))
+        .withHeader("CorrelationId", equalTo(uuid))
+
+  def verifyIpPost(expectedCount: Int = 1): Unit = {
+    val expectedIpPayload: JsValue = Json.obj(
       "nino"                        -> member.nino,
       "firstName"                   -> member.firstName,
       "lastName"                    -> member.lastName,
@@ -186,27 +211,22 @@ class DesConnectorSpec
 
     server.verify(
       expectedCount,
-      postRequestedFor(urlEqualTo(desUrl))
-        .withHeader("Environment", equalTo("DES HEADER"))
-        .withHeader("OriginatorId", equalTo("DA_RAS"))
-        .withHeader("Authorization", equalTo("Bearer DES AUTH TOKEN"))
-        .withHeader("Content-Type", containing("application/json"))
-        .withHeader("CorrelationId", equalTo(uuid))
-        .withRequestBody(equalToJson(expectedDesPayload.toString()))
+      stubHeaders(postRequestedFor(urlEqualTo(ipUrl)))
+        .withRequestBody(equalToJson(expectedIpPayload.toString()))
     )
   }
 
-  def desAudits(): List[Map[String, String]] = {
+  def ipAudits(): List[Map[String, String]] = {
     val captor: ArgumentCaptor[Map[String, String]] = ArgumentCaptor.forClass(classOf[Map[String, String]])
 
     verify(mockAuditService, atLeastOnce())
-      .audit(eqTo(defaultConnector.DES_AUDIT_TYPE), any[String], captor.capture())(using any[HeaderCarrier])
+      .audit(eqTo(defaultConnector.ipAuditType), any[String], captor.capture())(using any[HeaderCarrier])
 
     captor.getAllValues.asScala.toList
   }
 
   def baseAuditFields(attempt: Int, outcome: String, requestSource: String = "API"): Map[String, String] = Map(
-    "downstreamService" -> "DES",
+    "downstreamService" -> ipName,
     "userIdentifier"    -> userId,
     "nino"              -> member.nino,
     "correlationId"     -> uuid,
@@ -234,20 +254,20 @@ class DesConnectorSpec
   def messagesAt(level: Level, logs: List[ILoggingEvent]): List[String] =
     logs.filter(_.getLevel == level).map(_.getFormattedMessage)
 
-  val tag = "[DesConnector][getResidencyStatus]"
+  val tag = s"[${ipName}Connector][getResidencyStatus]"
 
-  "DESConnector getResidencyStatus" should {
+  s"${ipName}Connector getResidencyStatus" should {
 
-    "return the residency status, and audit SUCCESS with the DES status, when 200 is returned with CY and CYPlusOne" in
-      withCaptureOfLoggingFrom(desLogger) { logs =>
-        stubDesResponse(200, successBody())
+    s"return the residency status, and audit SUCCESS with the $ipName status, when 200 is returned with CY and CYPlusOne" in
+      withCaptureOfLoggingFrom(ipLogger) { logs =>
+        stubIpResponse(200, successBody())
 
         await(defaultConnector.getResidencyStatus(member, userId)) shouldBe
           Right(ResidencyStatus("otherUKResident", Some("scotResident")))
 
-        verifyDesPost()
+        verifyIpPost()
 
-        val audits = desAudits()
+        val audits = ipAudits()
         audits      should have size 1
         audits.head should contain allElementsOf baseAuditFields(attempt = 1, outcome = "SUCCESS") +
           ("httpStatus" -> "200")
@@ -256,8 +276,8 @@ class DesConnectorSpec
         logs shouldBe empty
       }
 
-    "audit the request JSON payload sent to DES alongside the outcome" in {
-      stubDesResponse(200, successBody())
+    s"audit the request JSON payload sent to $ipName alongside the outcome" in {
+      stubIpResponse(200, successBody())
 
       await(defaultConnector.getResidencyStatus(member, userId))
 
@@ -269,7 +289,7 @@ class DesConnectorSpec
         "pensionSchemeOrganisationID" -> userId
       )
 
-      val audits = desAudits()
+      val audits = ipAudits()
       audits                                   should have size 1
       Json.parse(audits.head("requestJson")) shouldBe expectedPayload
     }
@@ -277,43 +297,43 @@ class DesConnectorSpec
     "When the requested API version is V2.0" should {
 
       "map a Welsh resident for CY and CYPlusOne" in {
-        stubDesResponse(200, successBody(current = "Welsh", nextYear = Some("Welsh")))
+        stubIpResponse(200, successBody(current = "Welsh", nextYear = Some("Welsh")))
 
         await(defaultConnector.getResidencyStatus(member, userId)) shouldBe
           Right(ResidencyStatus("welshResident", Some("welshResident")))
 
-        verifyDesPost()
+        verifyIpPost()
       }
 
       "map a Welsh resident moving to Scotland" in {
-        stubDesResponse(200, successBody(current = "Welsh", nextYear = Some("Scottish")))
+        stubIpResponse(200, successBody(current = "Welsh", nextYear = Some("Scottish")))
 
         await(defaultConnector.getResidencyStatus(member, userId)) shouldBe
           Right(ResidencyStatus("welshResident", Some("scotResident")))
 
-        verifyDesPost()
+        verifyIpPost()
       }
     }
 
     "return only CY when CYPlusOne is missing and the no-next-year-status toggle is on" in {
-      stubDesResponse(200, successBody(nextYear = None, deceased = None))
+      stubIpResponse(200, successBody(nextYear = None, deceased = None))
 
       await(defaultConnector.getResidencyStatus(member, userId)) shouldBe
         Right(ResidencyStatus("otherUKResident", None))
 
-      verifyDesPost()
+      verifyIpPost()
     }
 
     "return internal server error, and audit MISSING_NEXT_YEAR_STATUS, when CYPlusOne is missing and the toggle is off" in {
-      val connector = createDesConnector(allowNoNextYearStatusEnabled = false)
-      stubDesResponse(200, successBody(nextYear = None))
+      val connector = createIpConnector(allowNoNextYearStatusEnabled = false)
+      stubIpResponse(200, successBody(nextYear = None))
 
       await(connector.getResidencyStatus(member, userId)) shouldBe
         Left(ResidencyStatusFailure(connector.error_InternalServerError, "Internal server error."))
 
-      verifyDesPost()
+      verifyIpPost()
 
-      val audits       = desAudits()
+      val audits       = ipAudits()
       assertSingleFailureAudit(
         audits,
         "reason"       -> "MISSING_NEXT_YEAR_STATUS",
@@ -322,15 +342,15 @@ class DesConnectorSpec
       )
     }
 
-    "return matching failed, and audit MATCHING_FAILED with status 404, when DES returns 404" in {
-      stubDesResponse(404, failureBody(ResidencyStatusFailure("STATUS_UNAVAILABLE", noStatusReason)))
+    s"return matching failed, and audit MATCHING_FAILED with status 404, when $ipName returns 404" in {
+      stubIpResponse(404, failureBody(ResidencyStatusFailure("STATUS_UNAVAILABLE", noStatusReason)))
 
       await(defaultConnector.getResidencyStatus(member, userId)) shouldBe
         Left(ResidencyStatusFailure(appContext.matchingFailedStatus, noStatusReason))
 
-      verifyDesPost()
+      verifyIpPost()
 
-      val audits       = desAudits()
+      val audits       = ipAudits()
       assertSingleFailureAudit(
         audits,
         "reason"       -> "MATCHING_FAILED",
@@ -339,15 +359,15 @@ class DesConnectorSpec
       )
     }
 
-    "return matching failed, and audit MATCHING_FAILED with status 403, when DES returns 403" in {
-      stubDesResponse(403, """{"code":"STATUS_UNAVAILABLE"}""")
+    s"return matching failed, and audit MATCHING_FAILED with status 403, when $ipName returns 403" in {
+      stubIpResponse(403, """{"code":"STATUS_UNAVAILABLE"}""")
 
       await(defaultConnector.getResidencyStatus(member, userId)) shouldBe
         Left(ResidencyStatusFailure(appContext.matchingFailedStatus, noStatusReason))
 
-      verifyDesPost()
+      verifyIpPost()
 
-      val audits       = desAudits()
+      val audits       = ipAudits()
       assertSingleFailureAudit(
         audits,
         "reason"       -> "MATCHING_FAILED",
@@ -356,12 +376,12 @@ class DesConnectorSpec
       )
     }
 
-    "put the correlationId and requestId in the MDC of DES log lines, so logback can emit them as fields" in
-      withCaptureOfLoggingFrom(desLogger) { logs =>
+    s"put the correlationId and requestId in the MDC of $ipName log lines, so logback can emit them as fields" in
+      withCaptureOfLoggingFrom(ipLogger) { logs =>
         val requestId                        = "govuk-tax-abc-123"
         given hcWithRequestId: HeaderCarrier = HeaderCarrier(requestId = Some(RequestId(requestId)))
 
-        stubDesResponse(404, failureBody(ResidencyStatusFailure("STATUS_UNAVAILABLE", noStatusReason)))
+        stubIpResponse(404, failureBody(ResidencyStatusFailure("STATUS_UNAVAILABLE", noStatusReason)))
 
         await(defaultConnector.getResidencyStatus(member, userId))
 
@@ -373,16 +393,16 @@ class DesConnectorSpec
         }
       }
 
-    "return deceased, and audit DECEASED, when DES flags the member as deceased" in
-      withCaptureOfLoggingFrom(desLogger) { logs =>
-        stubDesResponse(200, successBody(nextYear = Some("Uk"), deceased = Some(true)))
+    s"return deceased, and audit DECEASED, when $ipName flags the member as deceased" in
+      withCaptureOfLoggingFrom(ipLogger) { logs =>
+        stubIpResponse(200, successBody(nextYear = Some("Uk"), deceased = Some(true)))
 
         await(defaultConnector.getResidencyStatus(member, userId)) shouldBe
           Left(ResidencyStatusFailure("DECEASED", noStatusReason))
 
-        verifyDesPost()
+        verifyIpPost()
 
-        val audits       = desAudits()
+        val audits       = ipAudits()
         assertSingleFailureAudit(
           audits,
           "reason"       -> "DECEASED",
@@ -397,14 +417,14 @@ class DesConnectorSpec
         )
       }
 
-    "return internal server error, and audit BAD_REQUEST, when DES returns 400" in {
-      stubDesResponse(400, failureBody(ResidencyStatusFailure("DO_NOT_RE_PROCESS", "Internal server error.")))
+    s"return internal server error, and audit BAD_REQUEST, when $ipName returns 400" in {
+      stubIpResponse(400, failureBody(ResidencyStatusFailure("DO_NOT_RE_PROCESS", "Internal server error.")))
 
       await(defaultConnector.getResidencyStatus(member, userId)) shouldBe Left(internalServerError)
 
-      verifyDesPost()
+      verifyIpPost()
 
-      val audits = desAudits()
+      val audits = ipAudits()
 
       assertSingleFailureAudit(
         audits,
@@ -414,15 +434,15 @@ class DesConnectorSpec
       )
     }
 
-    "retry, then return internal server error and audit each attempt, when DES returns 500" in
-      withCaptureOfLoggingFrom(desLogger) { logs =>
-        stubDesResponse(500, failureBody(internalServerError))
+    s"retry, then return internal server error and audit each attempt, when $ipName returns 500" in
+      withCaptureOfLoggingFrom(ipLogger) { logs =>
+        stubIpResponse(500, failureBody(internalServerError))
 
         await(defaultConnector.getResidencyStatus(member, userId)) shouldBe Left(internalServerError)
 
-        verifyDesPost(expectedCount = 3)
+        verifyIpPost(expectedCount = 3)
 
-        val audits     = desAudits()
+        val audits     = ipAudits()
         assertFailureAuditPerAttempt(
           audits,
           attempts = 3,
@@ -442,15 +462,15 @@ class DesConnectorSpec
         }
       }
 
-    "retry, then return service unavailable and audit each attempt, when DES returns 503" in {
-      stubDesResponse(503)
+    s"retry, then return service unavailable and audit each attempt, when $ipName returns 503" in {
+      stubIpResponse(503)
 
       await(defaultConnector.getResidencyStatus(member, userId)) shouldBe
         Left(ResidencyStatusFailure("SERVICE_UNAVAILABLE", "Service unavailable"))
 
-      verifyDesPost(expectedCount = 3)
+      verifyIpPost(expectedCount = 3)
 
-      val audits     = desAudits()
+      val audits     = ipAudits()
       assertFailureAuditPerAttempt(
         audits,
         attempts = 3,
@@ -459,14 +479,14 @@ class DesConnectorSpec
       )
     }
 
-    "retry, then return internal server error and audit UNEXPECTED_STATUS, when DES returns a status we don't handle" in {
-      stubDesResponse(502)
+    s"retry, then return internal server error and audit UNEXPECTED_STATUS, when $ipName returns a status we don't handle" in {
+      stubIpResponse(502)
 
       await(defaultConnector.getResidencyStatus(member, userId)) shouldBe Left(internalServerError)
 
-      verifyDesPost(expectedCount = 3)
+      verifyIpPost(expectedCount = 3)
 
-      val audits = desAudits()
+      val audits = ipAudits()
 
       assertFailureAuditPerAttempt(
         audits,
@@ -477,18 +497,18 @@ class DesConnectorSpec
       )
     }
 
-    "return internal server error, and audit TIMEOUT with no HTTP status, when the DES request times out" in {
+    s"return internal server error, and audit TIMEOUT with no HTTP status, when the $ipName request times out" in {
       server.stubFor(
-        post(urlEqualTo(desUrl)).willReturn(aResponse().withStatus(200).withFixedDelay(4000))
+        post(urlEqualTo(ipUrl)).willReturn(aResponse().withStatus(200).withFixedDelay(4000))
       )
 
       await(defaultConnector.getResidencyStatus(member, userId)) shouldBe Left(internalServerError)
 
       eventually(timeout(Span(8, Seconds)), interval(Span(200, Millis))) {
-        verifyDesPost()
+        verifyIpPost()
       }
 
-      val audits = desAudits()
+      val audits = ipAudits()
 
       assertSingleFailureAudit(
         audits,
@@ -499,17 +519,17 @@ class DesConnectorSpec
       audits.head.keySet should not contain "httpStatus"
     }
 
-    "return internal server error, and audit the failure, when DES resets the connection" in {
-      val connector = createDesConnector(retryEnabled = false)
+    s"return internal server error, and audit the failure, when $ipName resets the connection" in {
+      val connector = createIpConnector(retryEnabled = false)
       server.stubFor(
-        post(urlEqualTo(desUrl)).willReturn(aResponse().withFault(Fault.CONNECTION_RESET_BY_PEER))
+        post(urlEqualTo(ipUrl)).willReturn(aResponse().withFault(Fault.CONNECTION_RESET_BY_PEER))
       )
 
       await(connector.getResidencyStatus(member, userId)) shouldBe Left(internalServerError)
 
-      verifyDesPost()
+      verifyIpPost()
 
-      val audits = desAudits()
+      val audits = ipAudits()
 
       assertSingleFailureAudit(
         audits,
@@ -519,16 +539,16 @@ class DesConnectorSpec
       audits.head.keySet should contain("cause")
     }
 
-    "return internal server error, and audit CONNECTION_FAILURE, when DES refuses the connection" in {
+    s"return internal server error, and audit CONNECTION_FAILURE, when $ipName refuses the connection" in {
 
       // a local port with nothing listening, so connecting to it is refused
       val unusedPort: Int = Using.resource(new ServerSocket(0))(_.getLocalPort)
 
-      val connector = createDesConnector(retryEnabled = false, baseUrl = s"http://localhost:$unusedPort")
+      val connector = createIpConnector(retryEnabled = false, baseUrl = s"http://localhost:$unusedPort")
 
       await(connector.getResidencyStatus(member, userId)) shouldBe Left(internalServerError)
 
-      val audits = desAudits()
+      val audits = ipAudits()
 
       assertSingleFailureAudit(
         audits,
@@ -540,15 +560,15 @@ class DesConnectorSpec
       audits.head.keySet should not contain "httpStatus"
     }
 
-    "retry, then return internal server error and audit PARSE_ERROR without parse paths, when DES returns non-JSON" in
-      withCaptureOfLoggingFrom(desLogger) { logs =>
-        stubDesResponse(200, s"<html>${member.nino}</html>")
+    s"retry, then return internal server error and audit PARSE_ERROR without parse paths, when $ipName returns non-JSON" in
+      withCaptureOfLoggingFrom(ipLogger) { logs =>
+        stubIpResponse(200, s"<html>${member.nino}</html>")
 
         await(defaultConnector.getResidencyStatus(member, userId)) shouldBe Left(internalServerError)
 
-        verifyDesPost(expectedCount = 3)
+        verifyIpPost(expectedCount = 3)
 
-        val audits = desAudits()
+        val audits = ipAudits()
         assertFailureAuditPerAttempt(audits, attempts = 3, "reason" -> "PARSE_ERROR", "httpStatus" -> "200")
         audits.foreach { audit =>
           audit.keySet should contain("cause")
@@ -566,15 +586,15 @@ class DesConnectorSpec
       }
 
     "retry, then return internal server error and audit INVALID_RESPONSE with the failing JSON paths, " +
-      "when DES returns JSON of the wrong shape" in
-      withCaptureOfLoggingFrom(desLogger) { logs =>
-        stubDesResponse(200, s"""{"nino":"${member.nino}","unexpected":"shape"}""")
+      s"when $ipName returns JSON of the wrong shape" in
+      withCaptureOfLoggingFrom(ipLogger) { logs =>
+        stubIpResponse(200, s"""{"nino":"${member.nino}","unexpected":"shape"}""")
 
         await(defaultConnector.getResidencyStatus(member, userId)) shouldBe Left(internalServerError)
 
-        verifyDesPost(expectedCount = 3)
+        verifyIpPost(expectedCount = 3)
 
-        val audits = desAudits()
+        val audits = ipAudits()
         assertFailureAuditPerAttempt(audits, attempts = 3, "reason" -> "INVALID_RESPONSE", "httpStatus" -> "200")
         audits.foreach(_("parseErrors") should include("/currentYearResidencyStatus"))
 
@@ -587,19 +607,19 @@ class DesConnectorSpec
         messages(logs).foreach(_ should not include member.nino)
       }
 
-    "pass DES's failure body through, and audit DES_FAILURE_RESPONSE, when DES returns a failure body with 200" in {
-      val desFailure = ResidencyStatusFailure("STATUS_UNAVAILABLE", noStatusReason)
-      stubDesResponse(200, failureBody(desFailure))
+    s"pass $ipName's failure body through, and audit ${ipName}_FAILURE_RESPONSE, when $ipName returns a failure body with 200" in {
+      val ipFailure = ResidencyStatusFailure("STATUS_UNAVAILABLE", noStatusReason)
+      stubIpResponse(200, failureBody(ipFailure))
 
-      await(defaultConnector.getResidencyStatus(member, userId)) shouldBe Left(desFailure)
+      await(defaultConnector.getResidencyStatus(member, userId)) shouldBe Left(ipFailure)
 
-      verifyDesPost()
+      verifyIpPost()
 
-      val audits = desAudits()
+      val audits = ipAudits()
 
       assertSingleFailureAudit(
         audits,
-        "reason"       -> "DES_FAILURE_RESPONSE",
+        "reason"       -> s"${ipName}_FAILURE_RESPONSE",
         "httpStatus"   -> "200",
         "responseCode" -> "STATUS_UNAVAILABLE"
       )
@@ -608,15 +628,15 @@ class DesConnectorSpec
     "for a bulk request" should {
 
       "retry a 429 when bulk retry is on but retry is off, auditing both attempts as FE_BULK" in {
-        val connector = createDesConnector(retryEnabled = false, bulkRetryEnabled = true)
-        stubDes429ThenSuccess("bulk-retry-429-then-success", successBody())
+        val connector = createIpConnector(retryEnabled = false, bulkRetryEnabled = true)
+        stubIp429ThenSuccess("bulk-retry-429-then-success", successBody())
 
         await(connector.getResidencyStatus(member, userId, isBulkRequest = true)) shouldBe
           Right(ResidencyStatus("otherUKResident", Some("scotResident")))
 
-        verifyDesPost(expectedCount = 2)
+        verifyIpPost(expectedCount = 2)
 
-        val audits = desAudits()
+        val audits = ipAudits()
         audits should have size 2
 
         audits.head should contain allElementsOf baseAuditFields(1, "FAILURE", "FE_BULK") ++ Map(
@@ -628,15 +648,15 @@ class DesConnectorSpec
       }
 
       "not retry a 429 when both bulk retry and retry are off" in {
-        val connector = createDesConnector(retryEnabled = false, bulkRetryEnabled = false)
-        stubDesResponse(429)
+        val connector = createIpConnector(retryEnabled = false, bulkRetryEnabled = false)
+        stubIpResponse(429)
 
         await(connector.getResidencyStatus(member, userId, isBulkRequest = true)) shouldBe
           Left(ResidencyStatusFailure("TOO_MANY_REQUESTS", "Too Many Requests."))
 
-        verifyDesPost()
+        verifyIpPost()
 
-        val audits = desAudits()
+        val audits = ipAudits()
         audits should have size 1
 
         audits.head should contain allElementsOf baseAuditFields(
@@ -650,28 +670,28 @@ class DesConnectorSpec
     "retrying" should {
 
       "succeed on the second attempt after a 429, auditing a FAILURE then a SUCCESS under one correlation id" in {
-        stubDes429ThenSuccess("retry-429-then-success", successBody(nextYear = None))
+        stubIp429ThenSuccess("retry-429-then-success", successBody(nextYear = None))
 
         await(defaultConnector.getResidencyStatus(member, userId)) shouldBe
           Right(ResidencyStatus("otherUKResident"))
 
-        verifyDesPost(expectedCount = 2)
+        verifyIpPost(expectedCount = 2)
 
-        val audits = desAudits()
+        val audits = ipAudits()
         audits.map(a => a("attempt") -> a("outcome")) shouldBe List("1" -> "FAILURE", "2" -> "SUCCESS")
         audits.map(_("correlationId")).distinct       shouldBe List(uuid)
       }
 
-      "give up after 3 attempts when DES keeps returning 429, auditing every attempt" in
-        withCaptureOfLoggingFrom(desLogger) { logs =>
-          stubDesResponse(429)
+      s"give up after 3 attempts when $ipName keeps returning 429, auditing every attempt" in
+        withCaptureOfLoggingFrom(ipLogger) { logs =>
+          stubIpResponse(429)
 
           await(defaultConnector.getResidencyStatus(member, userId)) shouldBe
             Left(ResidencyStatusFailure("TOO_MANY_REQUESTS", "Too Many Requests."))
 
-          verifyDesPost(expectedCount = 3)
+          verifyIpPost(expectedCount = 3)
 
-          val audits       = desAudits()
+          val audits       = ipAudits()
           assertFailureAuditPerAttempt(
             audits,
             attempts = 3,
@@ -684,38 +704,60 @@ class DesConnectorSpec
           val warningLogs = messagesAt(Level.WARN, logs)
           warningLogs.filter(_.contains("outcome=FAILURE reason=TOO_MANY_REQUESTS")) should have size 3
 
-          warningLogs.filter(_.contains("Retrying DES call")) shouldBe List(
-            s"$tag Retrying DES call userId=$userId corrId=$uuid attempt=2",
-            s"$tag Retrying DES call userId=$userId corrId=$uuid attempt=3"
+          warningLogs.filter(_.contains(s"Retrying $ipName call")) shouldBe List(
+            s"$tag Retrying $ipName call userId=$userId corrId=$uuid attempt=2",
+            s"$tag Retrying $ipName call userId=$userId corrId=$uuid attempt=3"
           )
 
           messagesAt(Level.ERROR, logs) shouldBe empty
         }
 
       "log and audit the incoming requestId alongside the correlationId on every attempt" in
-        withCaptureOfLoggingFrom(desLogger) { logs =>
+        withCaptureOfLoggingFrom(ipLogger) { logs =>
           val requestId                        = "govuk-tax-4e9f-aabb-1234"
           given hcWithRequestId: HeaderCarrier = HeaderCarrier(requestId = Some(RequestId(requestId)))
 
-          stubDesResponse(429)
+          stubIpResponse(429)
 
           await(defaultConnector.getResidencyStatus(member, userId)) shouldBe
             Left(ResidencyStatusFailure("TOO_MANY_REQUESTS", "Too Many Requests."))
 
-          verifyDesPost(expectedCount = 3)
+          verifyIpPost(expectedCount = 3)
 
           // the requestId sits beside the correlationId in every audit event
-          val audits = desAudits()
+          val audits = ipAudits()
           audits should have size 3
           audits.foreach(_ should contain allElementsOf Map("correlationId" -> uuid, "requestId" -> requestId))
 
           // and beside the correlationId in the retry log line
-          messagesAt(Level.WARN, logs).filter(_.contains("Retrying DES call")) shouldBe List(
-            s"$tag Retrying DES call userId=$userId corrId=$uuid attempt=2 requestId=$requestId",
-            s"$tag Retrying DES call userId=$userId corrId=$uuid attempt=3 requestId=$requestId"
+          messagesAt(Level.WARN, logs).filter(_.contains(s"Retrying $ipName call")) shouldBe List(
+            s"$tag Retrying $ipName call userId=$userId corrId=$uuid attempt=2 requestId=$requestId",
+            s"$tag Retrying $ipName call userId=$userId corrId=$uuid attempt=3 requestId=$requestId"
           )
         }
     }
   }
+
+}
+
+class DesConnectorSpec extends IntegrationPlatformConnectorSpec {
+  override def ipName              = "DES"
+  override def ipAuditType: String = DES_AUDIT_TYPE
+
+  override def fakeApplication(): Application =
+    applicationBuilder()
+      .configure("toggle-feature.hip.api-6xxx" -> false)
+      .build()
+
+}
+
+class HipConnectorSpec extends IntegrationPlatformConnectorSpec {
+  override def ipName              = "HIP"
+  override def ipAuditType: String = HIP_AUDIT_TYPE
+
+  override def fakeApplication(): Application =
+    applicationBuilder()
+      .configure("toggle-feature.hip.api-6xxx" -> true)
+      .build()
 
 }

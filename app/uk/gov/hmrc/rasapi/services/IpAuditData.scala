@@ -18,7 +18,7 @@ package uk.gov.hmrc.rasapi.services
 
 import uk.gov.hmrc.rasapi.models.{ConnectorFailure, NINO}
 
-object DesAuditData {
+object IpAuditData {
 
   private def baseMap(
     userId: String,
@@ -28,10 +28,11 @@ object DesAuditData {
     attempt: Int,
     isBulkRequest: Boolean,
     outcome: String,
-    requestJson: String
+    requestJson: String,
+    ipName: String
   ): Map[String, String] =
     Map(
-      "downstreamService" -> "DES",
+      "downstreamService" -> ipName,
       "userIdentifier"    -> userId,
       "nino"              -> nino,
       "correlationId"     -> corrId,
@@ -48,10 +49,11 @@ object DesAuditData {
     requestId: Option[String],
     attempt: Int,
     isBulkRequest: Boolean,
+    ipName: String,
     httpStatus: Int,
     requestJson: String
   ): Map[String, String] =
-    baseMap(userId, nino, corrId, requestId, attempt, isBulkRequest, "SUCCESS", requestJson) +
+    baseMap(userId, nino, corrId, requestId, attempt, isBulkRequest, "SUCCESS", requestJson, ipName) +
       ("httpStatus" -> httpStatus.toString)
 
   def failure(
@@ -61,6 +63,7 @@ object DesAuditData {
     requestId: Option[String],
     attempt: Int,
     isBulkRequest: Boolean,
+    ipName: String,
     failure: ConnectorFailure,
     responseCode: String, // the code returned to the caller for this attempt, e.g. DO_NOT_RE_PROCESS
     requestJson: String
@@ -70,7 +73,7 @@ object DesAuditData {
     val cause       = failure.cause.map(c => "cause" -> c.getClass.getSimpleName)
     val errorDetail = failure.cause.flatMap(c => Option(c.getMessage)).map("errorDetail" -> _)
 
-    baseMap(userId, nino, corrId, requestId, attempt, isBulkRequest, "FAILURE", requestJson) ++
+    baseMap(userId, nino, corrId, requestId, attempt, isBulkRequest, "FAILURE", requestJson, ipName) ++
       Map("reason" -> failure.reason.toString, "responseCode" -> responseCode) ++
       status ++ parseErrors ++ cause ++ errorDetail
   }

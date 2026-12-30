@@ -29,11 +29,14 @@ import uk.gov.hmrc.rasapi.services.AuditService
 import uk.gov.hmrc.rasapi.utils.{CorrelationIdGenerator, LogHelper}
 import uk.gov.hmrc.rasapi.utils.LogHelper.failureText
 
+import java.time.Instant
+import java.time.format.DateTimeFormatter
+import java.time.temporal.ChronoUnit
 import javax.inject.Inject
 import scala.concurrent.{ExecutionContext, Future}
 import scala.util.{Failure, Success, Try}
 
-class DesConnector @Inject() (
+class IntegrationPlatformConnector @Inject() (
   httpPost: HttpClientV2Provider,
   val auditService: AuditService,
   val appContext: AppContext,
@@ -41,6 +44,7 @@ class DesConnector @Inject() (
 )(using ec: ExecutionContext)
     extends Logging {
 
+  import IntegrationPlatformConnector.*
   val uk       = "Uk"
   val scot     = "Scottish"
   val scotRes  = "scotResident"
@@ -48,11 +52,9 @@ class DesConnector @Inject() (
   val welshRes = "welshResident"
   val otherUk  = "otherUKResident"
 
-  val DES_AUDIT_TYPE: String = "ReliefAtSourceAudit_DES_Response"
-
   val correlationIdMdcKey: String = "correlationId"
 
-  private val tag = "[DesConnector][getResidencyStatus]"
+  lazy val tag = s"[${ipName}Connector][getResidencyStatus]"
 
   private def withCorrelationMdc[A](corrId: String, requestId: Option[String])(block: => A): A = {
     // Put a key only if it isn't already in the MDC, and return the key we actually set so it can be
@@ -74,7 +76,12 @@ class DesConnector @Inject() (
     }
   }
 
-  lazy val desBaseUrl: String                = appContext.servicesConfig.baseUrl("des")
+  lazy val (ipBaseUrl, ipName, ipFailureResponse, ipAuditType) =
+    if (appContext.hip6xxxEnabled)
+      (appContext.servicesConfig.baseUrl("hip"), "HIP", HIP_FAILURE_RESPONSE, HIP_AUDIT_TYPE)
+    else
+      (appContext.servicesConfig.baseUrl("des"), "DES", DES_FAILURE_RESPONSE, DES_AUDIT_TYPE)
+
   lazy val error_InternalServerError: String = appContext.internalServerErrorStatus
   lazy val error_Deceased: String            = appContext.deceasedStatus
   lazy val error_MatchingFailed: String      = appContext.matchingFailedStatus
@@ -89,6 +96,8 @@ class DesConnector @Inject() (
   lazy val isBulkRetryEnabled: Boolean       = appContext.bulkRetryEnabled
   lazy val error_TooManyRequests: String     = appContext.tooManyRequestsStatus
 
+  lazy val hipAuthToken: String            = appContext.hipAuthToken
+  lazy val hipReceiptDate: String          = DateTimeFormatter.ISO_INSTANT.format(Instant.now().truncatedTo(ChronoUnit.SECONDS))
   lazy val nonRetryableErrors: Seq[String] = List(error_MatchingFailed, error_Deceased, error_DoNotReProcess)
 
   def canRetryRequest(isBulkRequest: Boolean): Boolean = isRetryEnabled || (isBulkRetryEnabled && isBulkRequest)
@@ -102,30 +111,41 @@ class DesConnector @Inject() (
     isBulkRequest: Boolean = false
   )(using hc: HeaderCarrier): Future[Either[ResidencyStatusFailure, ResidencyStatus]] = {
 
-    val uri       = s"$desBaseUrl/individuals/residency-status/"
+    val uri       = s"$ipBaseUrl/individuals/residency-status/"
     val corrId    = correlationIdGenerator.correlationId
     val requestId = hc.requestId.map(_.value)
 
-    val desHeaders = Seq(
-      "Environment"   -> desUrlHeaderEnv,
-      "OriginatorId"  -> "DA_RAS",
-      "Content-Type"  -> "application/json",
-      "authorization" -> s"Bearer $desAuthToken",
-      "CorrelationId" -> corrId
-    )
+    val ipHeaders =
+      if (appContext.hip6xxxEnabled)
+        Seq(
+          "Authorization"         -> s"Basic $hipAuthToken",
+          "Content-Type"          -> "application/json",
+          "correlationId"         -> corrId,
+          "gov-uk-originator-id"  -> appContext.hipOriginator,
+          "X-Receipt-Date"        -> hipReceiptDate,
+          "X-Transmitting-System" -> "HIP"
+        )
+      else
+        Seq(
+          "Environment"           -> desUrlHeaderEnv,
+          "OriginatorId"          -> "DA_RAS",
+          "Content-Type"          -> "application/json",
+          "authorization"         -> s"Bearer $desAuthToken",
+          "CorrelationId"         -> corrId
+        )
 
     def getResultAndProcess(retryCount: Int = 1): Future[Either[ResidencyStatusFailure, ResidencyStatus]] = {
-      val requestData = DesRequestData(userId, member.nino, corrId, requestId, retryCount, isBulkRequest)
+      val requestData = IpRequestData(userId, member.nino, corrId, requestId, retryCount, isBulkRequest, ipName)
 
       if (retryCount > 1) {
         withCorrelationMdc(corrId, requestId) {
           logger.warn(
-            s"$tag Retrying DES call userId=$userId corrId=$corrId attempt=$retryCount ${LogHelper.requestId(hc)}".trim
+            s"$tag Retrying $ipName call userId=$userId corrId=$corrId attempt=$retryCount ${LogHelper.requestId(hc)}".trim
           )
         }
       }
 
-      sendResidencyStatusRequest(uri, member, desHeaders, requestData) flatMap {
+      sendResidencyStatusRequest(uri, member, ipHeaders, requestData) flatMap {
         case Right(result)                                                                          => Future.successful(Right(result))
         case Left(result) if retryCount < retryLimit && isCodeRetryable(result.code, isBulkRequest) =>
           Thread.sleep(retryDelay) // Delay before sending to HoD to try to avoid transactions per second(tps) clash
@@ -143,8 +163,8 @@ class DesConnector @Inject() (
   private def sendResidencyStatusRequest(
     uri: String,
     member: IndividualDetails,
-    desHeaders: Seq[(String, String)],
-    call: DesRequestData
+    ipHeaders: Seq[(String, String)],
+    call: IpRequestData
   )(using hc: HeaderCarrier): Future[Either[ResidencyStatusFailure, ResidencyStatus]] = {
 
     val payload = Json.toJson(
@@ -153,12 +173,12 @@ class DesConnector @Inject() (
         .as[JsObject] + ("pensionSchemeOrganisationID" -> Json.toJson(call.userId))
     )
 
-    val desHc = HeaderCarrier(requestId = hc.requestId, sessionId = hc.sessionId)
+    val ipHc = HeaderCarrier(requestId = hc.requestId, sessionId = hc.sessionId)
 
     httpPost
       .get()
-      .post(url"$uri")(using desHc)
-      .setHeader(desHeaders*)
+      .post(url"$uri")(using ipHc)
+      .setHeader(ipHeaders*)
       .withBody(payload)
       .execute[HttpResponse]
       .map(resolveResponse)
@@ -188,10 +208,10 @@ class DesConnector @Inject() (
             )
           case JsError(errors)       =>
             json.validate[ResidencyStatusFailure](ResidencyStatusFormats.failureFormats).asOpt match {
-              // DES sent its own failure body - code is passed through to the caller unchanged
-              case Some(desFailure) =>
-                Left(ConnectorFailure(DES_FAILURE_RESPONSE, Some(status), upstreamFailure = Some(desFailure)))
-              case None             => Left(ConnectorFailure.invalidResponse(status, errors))
+              // integration platform sent its own failure body - code is passed through to the caller unchanged
+              case Some(ipFailure) =>
+                Left(ConnectorFailure(ipFailureResponse, Some(status), upstreamFailure = Some(ipFailure)))
+              case None            => Left(ConnectorFailure.invalidResponse(status, errors))
             }
         }
     }
@@ -214,7 +234,7 @@ class DesConnector @Inject() (
     val noStatus      = "Cannot provide a residency status for this pension scheme member."
     val internalError = "Internal server error."
 
-    // if DES sent its own failure body pass it through unchanged, otherwise map our reason to a code
+    // if integration platform sent its own failure body pass it through unchanged, otherwise map our reason to a code
     failure.upstreamFailure.getOrElse {
       failure.reason match {
         case MATCHING_FAILED                                  => ResidencyStatusFailure(error_MatchingFailed, noStatus)
@@ -230,7 +250,7 @@ class DesConnector @Inject() (
 
   private def recordRequestAndTransformResult(
     result: Either[ConnectorFailure, (ResidencyStatus, Int)],
-    requestData: DesRequestData,
+    requestData: IpRequestData,
     uri: String,
     requestJson: String
   )(using
@@ -238,7 +258,7 @@ class DesConnector @Inject() (
   ): Either[ResidencyStatusFailure, ResidencyStatus] =
     result match {
       case Right((residencyStatus, httpStatus)) =>
-        auditService.audit(DES_AUDIT_TYPE, uri, requestData.successAudit(httpStatus, requestJson))
+        auditService.audit(ipAuditType, uri, requestData.successAudit(httpStatus, requestJson))
         Right(residencyStatus)
 
       case Left(failure) =>
@@ -254,17 +274,23 @@ class DesConnector @Inject() (
 
         withCorrelationMdc(requestData.corrId, requestData.requestId) {
           failure.reason match {
-            case MATCHING_FAILED | DECEASED                                     => logger.info(line)
-            case TOO_MANY_REQUESTS | SERVICE_UNAVAILABLE | DES_FAILURE_RESPONSE => logger.warn(line)
-            case _                                                              => logger.error(line)
+            case MATCHING_FAILED | DECEASED                                                            => logger.info(line)
+            case TOO_MANY_REQUESTS | SERVICE_UNAVAILABLE | DES_FAILURE_RESPONSE | HIP_FAILURE_RESPONSE =>
+              logger.warn(line)
+            case _                                                                                     => logger.error(line)
           }
         }
 
-        auditService.audit(DES_AUDIT_TYPE, uri, requestData.failureAudit(failure, response.code, requestJson))
+        auditService.audit(ipAuditType, uri, requestData.failureAudit(failure, response.code, requestJson))
         Left(response)
     }
 
   private def convertResidencyStatus(residencyStatus: String): String =
     residencyStatus.replace(uk, otherUk).replace(scot, scotRes).replace(welsh, welshRes)
 
+}
+
+object IntegrationPlatformConnector {
+  val DES_AUDIT_TYPE: String = "ReliefAtSourceAudit_DES_Response"
+  val HIP_AUDIT_TYPE: String = "ReliefAtSourceAudit_HIP_Response"
 }
